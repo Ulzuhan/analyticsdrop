@@ -1,0 +1,20 @@
+bin/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.local/
+.env
+
+# Cachés locales de Go y de herramientas
+.cache/
+.gocache/
+.gomodcache/
+.modcache/
+.local_mod/
+.test_copy/
+
+# Salidas de compilación y cobertura
+/analyticsdrop
+*.out
