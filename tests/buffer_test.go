@@ -596,8 +596,10 @@ func TestSitesDeleteEvictsFlusher(t *testing.T) {
 	// Flush buffer
 	flusher.Flush()
 
-	// Verify site 2 views persisted cleanly
-	st2, err := database.Stats(db, siteID2, 7, time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC))
+	// Verify site 2 views persisted cleanly. The views came in through the HTTP
+	// ingest path, which stamps them with today's date, so the stats window has to
+	// end today too: a fixed date only holds for the week after it was written.
+	st2, err := database.Stats(db, siteID2, 7, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("stats site 2: %v", err)
 	}
