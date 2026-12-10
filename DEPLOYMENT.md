@@ -59,8 +59,9 @@ Auth (GoTrue). It guards the dashboard only; counting views needs no sign-in.
   provider by an internal address, set `ANALYTICSDROP_OIDC_INTERNAL_BASE` as
   well: discovery, keys, token and UserInfo go there, while the browser keeps
   the public issuer.
-- **The client:** Authorization Code with PKCE S256, scopes `openid profile
-  email`, ID tokens signed `ES256` or `RS256`. Register
+- **The client:** Authorization Code with PKCE S256, the secret sent in the
+  request body (`client_secret_post`), scopes `openid profile email`, ID
+  tokens signed `ES256` or `RS256`. Register
   `https://stats.example.com/auth/callback` as redirect URI and
   `https://stats.example.com/api/auth/backchannel-logout` as back-channel
   logout URI.

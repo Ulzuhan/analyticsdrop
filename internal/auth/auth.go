@@ -78,6 +78,11 @@ func (a *AuthService) useProvider(provider *oidc.Provider) {
 	} else {
 		log.Printf("[AUTH] Could not map the authorization endpoint to the public origin: %v", err)
 	}
+	// The secret goes in the request body (client_secret_post), as the client
+	// is registered. Left to guess, oauth2 tries the Authorization header
+	// first, and a provider that spends the code on that refusal (GoTrue)
+	// fails the sign-in.
+	endpoint.AuthStyle = oauth2.AuthStyleInParams
 	a.provider = provider
 	a.verifier = provider.Verifier(&oidc.Config{
 		ClientID: a.cfg.OIDCClientID,
