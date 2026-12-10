@@ -240,15 +240,22 @@ func DeleteSitesByOwner(db *DB, ownerSub string) ([]string, error) {
 	return ids, nil
 }
 
-// CheckReadOnly verifies SQLite is readable via a read-only transaction.
+// CheckReadOnly verifies SQLite is readable via a read-only transaction that
+// reads the schema's own tables: a constant query would pass on a database
+// file that lost them.
 func CheckReadOnly(db *DB) error {
 	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var ok int
-	return tx.QueryRow(`SELECT 1`).Scan(&ok)
+	for _, query := range []string{`SELECT 1 FROM site LIMIT 1`, `SELECT 1 FROM day_stat LIMIT 1`} {
+		var ok int
+		if err := tx.QueryRow(query).Scan(&ok); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+	return nil
 }
 
 // RecordView increments exactly one aggregate cell. There is no per-view

@@ -54,6 +54,10 @@ func (h *Handler) ingest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if siteID == "" {
+		var generation uint64
+		if h.keyCache != nil {
+			generation = h.keyCache.Generation()
+		}
 		site, err := database.GetSiteByKeyHash(h.db, keyHash)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -69,7 +73,7 @@ func (h *Handler) ingest(w http.ResponseWriter, r *http.Request) {
 		siteID = site.ID
 		siteRateLimit = site.RateLimitPerMin
 		if h.keyCache != nil {
-			h.keyCache.SetWithLimit(keyHash, siteID, siteRateLimit)
+			h.keyCache.SetWithLimitAt(generation, keyHash, siteID, siteRateLimit)
 		}
 	}
 	if subtle.ConstantTimeCompare([]byte(siteID), []byte(in.Sid)) != 1 {

@@ -62,7 +62,8 @@ func Load() *Config {
 		RateLimitPerMin:   getEnvAsInt("ANALYTICSDROP_RATE_LIMIT_PER_MIN", 120),
 		CountryHeader:     strings.TrimSpace(getEnv("ANALYTICSDROP_COUNTRY_HEADER", "")),
 		MaxBufferCells:    getEnvAsInt("ANALYTICSDROP_MAX_BUFFER_CELLS", 10000),
-		MaxCellsPerSite:   max(1, getEnvAsInt("ANALYTICSDROP_MAX_CELLS_PER_SITE", 2000)),
+		// 0 means no per-site cap: only MaxBufferCells bounds the buffer.
+		MaxCellsPerSite: max(0, getEnvAsInt("ANALYTICSDROP_MAX_CELLS_PER_SITE", 2000)),
 	}
 	rawMode := strings.ToLower(strings.TrimSpace(getEnv("ANALYTICSDROP_ACCESS_MODE", "admin")))
 	switch rawMode {
