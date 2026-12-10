@@ -42,6 +42,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 // Callback verifies the provider response and seals the session.
 func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
+	h.auth.ClearStateCookie(w)
 	session, err := h.auth.HandleCallback(r)
 	if err != nil {
 		log.Printf("[AUTH] OIDC callback verification failed: %v", err)

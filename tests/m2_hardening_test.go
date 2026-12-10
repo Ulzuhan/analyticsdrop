@@ -232,6 +232,7 @@ func TestSchemaIndicesAndQueryPlans(t *testing.T) {
 		"idx_oidc_sessions_subject",
 		"idx_oidc_sessions_expiry",
 		"idx_day_stat_site_day",
+		"idx_site_owner_sub",
 	}
 
 	for _, idx := range expectedIndices {

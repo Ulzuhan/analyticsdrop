@@ -10,52 +10,69 @@ import (
 )
 
 type Config struct {
-	Port             int
-	Host             string
-	PublicHost       string
-	SessionSecret    []byte
-	OIDCClientID     string
-	OIDCClientSecret string
-	OIDCIssuerURL    string
-	OIDCInternalBase string
-	OIDCProviderName string
-	OIDCRedirectURI  string
-	EnrollURL        string
-	AccountURL       string
-	DBPath           string
-	AdminUsers       map[string]bool
-	AdminGroup       string
-	RequiredGroup    string
-	DevMode          bool
-	FooterLinks      bool
-	RetentionDays    int
-	AllowQuerystring bool
-	SiteKeyPepper    string
-	RateLimitPerMin  int
+	Port              int
+	Host              string
+	PublicHost        string
+	SessionSecret     []byte
+	OIDCClientID      string
+	OIDCClientSecret  string
+	OIDCIssuerURL     string
+	OIDCInternalBase  string
+	OIDCRedirectURI   string
+	AccountURL        string
+	AccountSessionURL string
+	DBPath            string
+	AdminUsers        map[string]bool
+	AdminGroup        string
+	RequiredGroup     string
+	AccessMode        string
+	MaxSitesPerUser   int
+	DevMode           bool
+	FooterLinks       bool
+	RetentionDays     int
+	AllowQuerystring  bool
+	SiteKeyPepper     string
+	RateLimitPerMin   int
+	CountryHeader     string
+	MaxBufferCells    int
+	MaxCellsPerSite   int
 }
 
 func Load() *Config {
 	cfg := &Config{
-		Port:             getEnvAsInt("ANALYTICSDROP_PORT", 3469),
-		Host:             getEnv("ANALYTICSDROP_HOST", "0.0.0.0"),
-		PublicHost:       getEnv("ANALYTICSDROP_PUBLIC_HOST", "localhost:3469"),
-		OIDCClientID:     getEnv("ANALYTICSDROP_OIDC_CLIENT_ID", ""),
-		OIDCClientSecret: getEnv("ANALYTICSDROP_OIDC_CLIENT_SECRET", ""),
-		OIDCIssuerURL:    recortarDiscovery(strings.TrimSpace(getEnv("ANALYTICSDROP_OIDC_ISSUER", getEnv("ANALYTICSDROP_OIDC_DISCOVERY_URL", "")))),
-		OIDCInternalBase: strings.TrimRight(getEnv("ANALYTICSDROP_OIDC_INTERNAL_BASE", ""), "/"),
-		OIDCProviderName: strings.TrimSpace(getEnv("ANALYTICSDROP_OIDC_PROVIDER_NAME", "your provider")),
-		OIDCRedirectURI:  getEnv("ANALYTICSDROP_OIDC_REDIRECT_URI", "http://localhost:3469/auth/callback"),
-		EnrollURL:        getEnv("ANALYTICSDROP_ENROLL_URL", ""),
-		AccountURL:       getEnv("ANALYTICSDROP_ACCOUNT_URL", ""),
-		FooterLinks:      strings.TrimSpace(getEnv("KAICORP_FOOTER_LINKS", "")) != "",
-		DBPath:           getEnv("ANALYTICSDROP_DB_PATH", "./data/analyticsdrop.db"),
-		AdminGroup:       getEnv("ANALYTICSDROP_ADMIN_GROUP", ""),
-		RequiredGroup:    strings.TrimSpace(getEnv("ANALYTICSDROP_REQUIRED_GROUP", "")),
-		DevMode:          getEnvAsBool("ANALYTICSDROP_DEV_MODE", false),
-		RetentionDays:    getEnvAsInt("ANALYTICSDROP_RETENTION_DAYS", 365),
-		AllowQuerystring: getEnvAsBool("ANALYTICSDROP_ALLOW_QUERYSTRING", false),
-		SiteKeyPepper:    getEnv("ANALYTICSDROP_SITE_KEY_PEPPER", ""),
-		RateLimitPerMin:  getEnvAsInt("ANALYTICSDROP_RATE_LIMIT_PER_MIN", 120),
+		Port:              getEnvAsInt("ANALYTICSDROP_PORT", 3469),
+		Host:              getEnv("ANALYTICSDROP_HOST", "0.0.0.0"),
+		PublicHost:        getEnv("ANALYTICSDROP_PUBLIC_HOST", "localhost:3469"),
+		OIDCClientID:      getEnv("ANALYTICSDROP_OIDC_CLIENT_ID", ""),
+		OIDCClientSecret:  getEnv("ANALYTICSDROP_OIDC_CLIENT_SECRET", ""),
+		OIDCIssuerURL:     trimDiscoverySuffix(strings.TrimSpace(getEnv("ANALYTICSDROP_OIDC_ISSUER", getEnv("ANALYTICSDROP_OIDC_DISCOVERY_URL", "")))),
+		OIDCInternalBase:  strings.TrimRight(getEnv("ANALYTICSDROP_OIDC_INTERNAL_BASE", ""), "/"),
+		OIDCRedirectURI:   getEnv("ANALYTICSDROP_OIDC_REDIRECT_URI", "http://localhost:3469/auth/callback"),
+		AccountURL:        strings.TrimSpace(getEnv("ANALYTICSDROP_ACCOUNT_URL", "")),
+		AccountSessionURL: strings.TrimSpace(getEnv("ANALYTICSDROP_ACCOUNT_SESSION_URL", "")),
+		DBPath:            getEnv("ANALYTICSDROP_DB_PATH", "./data/analyticsdrop.db"),
+		AdminGroup:        getEnv("ANALYTICSDROP_ADMIN_GROUP", ""),
+		RequiredGroup:     strings.TrimSpace(getEnv("ANALYTICSDROP_REQUIRED_GROUP", "")),
+		MaxSitesPerUser:   max(1, getEnvAsInt("ANALYTICSDROP_MAX_SITES_PER_USER", 5)),
+		DevMode:           getEnvAsBool("ANALYTICSDROP_DEV_MODE", false),
+		FooterLinks:       strings.TrimSpace(getEnv("KAICORP_FOOTER_LINKS", "")) != "",
+		RetentionDays:     getEnvAsInt("ANALYTICSDROP_RETENTION_DAYS", 365),
+		AllowQuerystring:  getEnvAsBool("ANALYTICSDROP_ALLOW_QUERYSTRING", false),
+		SiteKeyPepper:     getEnv("ANALYTICSDROP_SITE_KEY_PEPPER", ""),
+		RateLimitPerMin:   getEnvAsInt("ANALYTICSDROP_RATE_LIMIT_PER_MIN", 120),
+		CountryHeader:     strings.TrimSpace(getEnv("ANALYTICSDROP_COUNTRY_HEADER", "")),
+		MaxBufferCells:    getEnvAsInt("ANALYTICSDROP_MAX_BUFFER_CELLS", 10000),
+		MaxCellsPerSite:   max(1, getEnvAsInt("ANALYTICSDROP_MAX_CELLS_PER_SITE", 2000)),
+	}
+	rawMode := strings.ToLower(strings.TrimSpace(getEnv("ANALYTICSDROP_ACCESS_MODE", "admin")))
+	switch rawMode {
+	case "", "admin":
+		cfg.AccessMode = "admin"
+	case "multi":
+		cfg.AccessMode = "multi"
+	default:
+		log.Printf("[WARN] Unrecognized ANALYTICSDROP_ACCESS_MODE=%q; defaulting to \"admin\".", rawMode)
+		cfg.AccessMode = "admin"
 	}
 	cfg.AdminUsers = parseUsers(getEnv("ANALYTICSDROP_ADMIN_USERS", ""))
 
@@ -101,11 +118,11 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
-func recortarDiscovery(raw string) string {
-	const sufijo = ".well-known/openid-configuration"
-	recortado := strings.TrimSuffix(raw, "/")
-	if strings.HasSuffix(recortado, sufijo) {
-		return strings.TrimSuffix(recortado, sufijo)
+func trimDiscoverySuffix(raw string) string {
+	const suffix = ".well-known/openid-configuration"
+	trimmed := strings.TrimSuffix(raw, "/")
+	if strings.HasSuffix(trimmed, suffix) {
+		return strings.TrimSuffix(trimmed, suffix)
 	}
 	return raw
 }
@@ -129,7 +146,14 @@ func (c *Config) IsAdmin(username string, groups []string) bool {
 	return c.AdminUsers[username]
 }
 
+func (c *Config) IsMultiTenant() bool {
+	return c.AccessMode == "multi"
+}
+
 func (c *Config) IsBootstrapAdmin() bool {
+	if c.IsMultiTenant() {
+		return false
+	}
 	return c.AdminGroup == "" && len(c.AdminUsers) == 0
 }
 

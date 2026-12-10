@@ -2,10 +2,11 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -32,7 +33,7 @@ func (a *AuthService) authorizeWithProvider(ctx context.Context, provider *oidc.
 	if !token.Valid() {
 		return errAccessRevoked
 	}
-	info, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
+	info, err := provider.UserInfo(a.oidcCtx(ctx), oauth2.StaticTokenSource(token))
 	if err != nil {
 		// Never forward a provider error body: it can carry credentials.
 		return errors.New("could not verify current OIDC authorization")
@@ -46,11 +47,46 @@ func (a *AuthService) authorizeWithProvider(ctx context.Context, provider *oidc.
 	if err := info.Claims(&claims); err != nil {
 		return errAccessRevoked
 	}
-	if a.cfg.RequiredGroup != "" && !slices.Contains(claims.Groups, a.cfg.RequiredGroup) {
-		return errAccessRevoked
+	groups := claims.Groups
+	if len(groups) == 0 {
+		groups = groupsFromAccessToken(token.AccessToken)
 	}
-	session.Groups = claims.Groups
+	if reqGroup := strings.TrimSpace(a.cfg.RequiredGroup); reqGroup != "" {
+		hasGroup := false
+		for _, g := range groups {
+			if strings.EqualFold(strings.TrimSpace(g), reqGroup) {
+				hasGroup = true
+				break
+			}
+		}
+		if !hasGroup {
+			return errAccessRevoked
+		}
+	}
+	session.Groups = groups
 	return nil
+}
+
+// groupsFromAccessToken extracts the `groups` claim from a JWT access token payload.
+// Providers such as Supabase GoTrue answer UserInfo with only `sub` and carry
+// group memberships in the access token instead. UserInfo already validated
+// this token, so reading its payload is safe without re-verifying here.
+func groupsFromAccessToken(raw string) []string {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var claims struct {
+		Groups []string `json:"groups"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return nil
+	}
+	return claims.Groups
 }
 
 // saveOIDCSession binds the cookie session to the access token lifetime.
@@ -156,10 +192,13 @@ func (a *AuthService) BackchannelLogout(ctx context.Context, raw string) error {
 	}
 	// exp is optional on logout tokens; checked by hand below when present.
 	verifier := provider.Verifier(&oidc.Config{
-		ClientID: a.cfg.OIDCClientID, SkipIssuerCheck: a.cfg.OIDCInternalBase != "", SkipExpiryCheck: true,
+		ClientID:             a.cfg.OIDCClientID,
+		SkipIssuerCheck:      a.cfg.OIDCInternalBase != "",
+		SkipExpiryCheck:      true,
+		SupportedSigningAlgs: []string{oidc.RS256, oidc.ES256},
 	})
-	token, err := verifier.Verify(ctx, raw)
-	if err != nil || !emisorValido(token.Issuer, a.cfg.OIDCIssuerURL, a.cfg.OIDCInternalBase) {
+	token, err := verifier.Verify(a.oidcCtx(ctx), raw)
+	if err != nil || !validIssuer(token.Issuer, a.cfg.OIDCIssuerURL, a.cfg.OIDCInternalBase) {
 		return errAccessRevoked
 	}
 	var claims struct {

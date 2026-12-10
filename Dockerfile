@@ -1,7 +1,10 @@
 # ==============================================================================
 # Build Stage
 # ==============================================================================
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+
+# The selected image is the compiler: never silently download another toolchain.
+ENV GOTOOLCHAIN=local
 
 WORKDIR /build
 
@@ -15,19 +18,23 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
-    -ldflags="-s -w -extldflags '-static'" \
+    -ldflags="-s -w" \
     -trimpath \
     -o /build/bin/analyticsdrop ./cmd/analyticsdrop
 
 # ==============================================================================
 # Production Runtime Stage (Hardened, Non-Root, Minimal)
 # ==============================================================================
-FROM alpine:3.21
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+
+# Pick up security fixes published after the pinned base image digest.
+RUN apk --no-cache upgrade
 
 RUN addgroup -g 10001 -S analyticsdrop && \
     adduser -u 10001 -S analyticsdrop -G analyticsdrop && \
     mkdir -p /data && \
-    chown -R analyticsdrop:analyticsdrop /data
+    chown -R analyticsdrop:analyticsdrop /data && \
+    chmod 700 /data
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
