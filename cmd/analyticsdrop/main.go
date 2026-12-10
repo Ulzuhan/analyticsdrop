@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Ulzuhan/analyticsdrop/internal/auth"
+	"github.com/Ulzuhan/analyticsdrop/internal/buildinfo"
 	"github.com/Ulzuhan/analyticsdrop/internal/config"
 	"github.com/Ulzuhan/analyticsdrop/internal/database"
 	"github.com/Ulzuhan/analyticsdrop/internal/handlers"
@@ -19,7 +20,11 @@ import (
 )
 
 func main() {
-	log.Println("AnalyticsDrop v0.4.0 — Dual-mode (admin + multi-tenant) & CI/CD v2")
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println(buildinfo.Version)
+		return
+	}
+	log.Printf("AnalyticsDrop v%s", buildinfo.Version)
 
 	cfg := config.Load()
 
