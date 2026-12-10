@@ -138,6 +138,18 @@ func (fp *fakeProvider) serveJWKS(w http.ResponseWriter, _ *http.Request) {
 
 func (fp *fakeProvider) serveToken(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
+	// Like GoTrue with a client registered as client_secret_post: a secret in
+	// the Authorization header is refused, and the attempt spends the code, so
+	// a client that guesses the header first cannot recover by retrying.
+	if r.Header.Get("Authorization") != "" || r.PostForm.Get("client_id") == "" {
+		fp.mu.Lock()
+		fp.idToken = ""
+		fp.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+		return
+	}
 	verifier := r.PostForm.Get("code_verifier")
 	fp.mu.Lock()
 	gate := fp.tokenGate

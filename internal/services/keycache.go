@@ -18,6 +18,10 @@ type KeyCache struct {
 	maxNegEntries int
 	negEntries    map[string]time.Time
 	negTTL        time.Duration
+	// generation moves on every EvictSite. A database lookup that started
+	// before an eviction may have read the row the eviction was about (a
+	// rotated or deleted key), so its result is not cached: see SetWithLimitAt.
+	generation uint64
 }
 
 // NewKeyCache constructs a KeyCache with default bounding and 60s negative TTL.
@@ -105,10 +109,36 @@ func (kc *KeyCache) SetWithLimit(hash, siteID string, rateLimitPerMin int) {
 		kc.SetNegative(hash)
 		return
 	}
-
 	kc.mu.Lock()
 	defer kc.mu.Unlock()
+	kc.setLocked(hash, siteID, rateLimitPerMin)
+}
 
+// Generation is read before a database lookup and handed to SetWithLimitAt.
+func (kc *KeyCache) Generation() uint64 {
+	kc.mu.RLock()
+	defer kc.mu.RUnlock()
+	return kc.generation
+}
+
+// SetWithLimitAt caches a lookup only if no site was evicted since generation
+// was read. Otherwise a key rotated or deleted while the lookup was in flight
+// would be cached again and keep working until evicted for space. It reports
+// whether the entry was stored.
+func (kc *KeyCache) SetWithLimitAt(generation uint64, hash, siteID string, rateLimitPerMin int) bool {
+	if siteID == "" {
+		return false
+	}
+	kc.mu.Lock()
+	defer kc.mu.Unlock()
+	if kc.generation != generation {
+		return false
+	}
+	kc.setLocked(hash, siteID, rateLimitPerMin)
+	return true
+}
+
+func (kc *KeyCache) setLocked(hash, siteID string, rateLimitPerMin int) {
 	// Clean any negative entry for this key
 	delete(kc.negEntries, hash)
 	if rateLimitPerMin > 0 {
@@ -213,6 +243,7 @@ func (kc *KeyCache) EvictSite(siteID string) {
 		}
 	}
 	delete(kc.limits, siteID)
+	kc.generation++
 	kc.compactOrderLocked()
 }
 

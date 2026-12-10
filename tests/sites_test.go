@@ -91,8 +91,8 @@ func TestSitesCRUD(t *testing.T) {
 	if detRec.Code != http.StatusOK {
 		t.Fatalf("detail = %d, want 200: %s", detRec.Code, detRec.Body.String())
 	}
-	if !strings.Contains(detRec.Body.String(), "0 visitas") {
-		t.Fatalf("fresh site should show 0 visitas: %s", detRec.Body.String())
+	if !strings.Contains(detRec.Body.String(), "0 views") {
+		t.Fatalf("fresh site should show 0 views: %s", detRec.Body.String())
 	}
 
 	// Also test JSON Accept support on list & detail.
@@ -141,8 +141,8 @@ func TestDetailReflectsIngest(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("detail = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "5 visitas") {
-		t.Fatalf("detail should show 5 visitas: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "5 views") {
+		t.Fatalf("detail should show 5 views: %s", rec.Body.String())
 	}
 }
 
@@ -313,14 +313,14 @@ func TestRotateWriteKeyAndDeleteForm(t *testing.T) {
 func TestReadyzPrivacyRedirectAndChrome(t *testing.T) {
 	r, cfg, db := testRouterDev(t)
 
-	// Index has no stray backtick and hides footer links by default.
+	// Index has no stray backtick and hides the family chrome by default.
 	idxRec := httptest.NewRecorder()
 	r.ServeHTTP(idxRec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if idxRec.Code != http.StatusOK || strings.Contains(idxRec.Body.String(), "`data-sid") {
 		t.Fatalf("index HTML invalid or has stray backtick: %s", idxRec.Body.String())
 	}
-	if strings.Contains(idxRec.Body.String(), "KaiCorp Labs") {
-		t.Fatalf("footer links should be off by default")
+	if strings.Contains(idxRec.Body.String(), `id="kc-app-switcher"`) || strings.Contains(idxRec.Body.String(), `class="ftr-nav"`) {
+		t.Fatalf("the family chrome should be off by default")
 	}
 
 	// /s and /privacy redirect to trailing slash.
@@ -343,13 +343,18 @@ func TestReadyzPrivacyRedirectAndChrome(t *testing.T) {
 		t.Fatalf("/privacy/ JSON = %d %s", privJSON.Code, privJSON.Body.String())
 	}
 
-	// FooterLinks & AccountURL render when enabled.
+	// The family chrome renders when enabled, and AccountURL in the dashboard header.
 	cfg.FooterLinks = true
 	cfg.AccountURL = "https://account.example.invalid"
 	idx2 := httptest.NewRecorder()
 	r.ServeHTTP(idx2, httptest.NewRequest(http.MethodGet, "/", nil))
-	if !strings.Contains(idx2.Body.String(), "KaiCorp Labs") || !strings.Contains(idx2.Body.String(), "https://account.example.invalid") {
-		t.Fatalf("enabled chrome/account links missing: %s", idx2.Body.String())
+	if !strings.Contains(idx2.Body.String(), `id="kc-app-switcher"`) || !strings.Contains(idx2.Body.String(), `class="ftr-nav"`) {
+		t.Fatalf("enabled family chrome missing: %s", idx2.Body.String())
+	}
+	dash := httptest.NewRecorder()
+	r.ServeHTTP(dash, httptest.NewRequest(http.MethodGet, "/s/", nil))
+	if !strings.Contains(dash.Body.String(), "https://account.example.invalid") {
+		t.Fatalf("dashboard lacks the account link: %s", dash.Body.String())
 	}
 
 	// /readyz returns 200 while open, 503 when DB is closed.

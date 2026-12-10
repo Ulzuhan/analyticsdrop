@@ -20,5 +20,5 @@ in `cmd/` and `internal/`, and AST tests enforce the invariant.
 
 ## Consequences
 
-+ `GET /privacy/` and `CONTRATOS.md` state exactly what is stored, verifiable against `internal/database/schema.go`.
++ `GET /privacy/` and `CONTRACTS.md` state exactly what is stored, verifiable against `internal/database/schema.go`.
 - No per-visitor funnels, no session replay — by design, not missing.

@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"log"
 	"os"
 	"strconv"
@@ -10,59 +11,58 @@ import (
 )
 
 type Config struct {
-	Port              int
-	Host              string
-	PublicHost        string
-	SessionSecret     []byte
-	OIDCClientID      string
-	OIDCClientSecret  string
-	OIDCIssuerURL     string
-	OIDCInternalBase  string
-	OIDCRedirectURI   string
-	AccountURL        string
-	AccountSessionURL string
-	DBPath            string
-	AdminUsers        map[string]bool
-	AdminGroup        string
-	RequiredGroup     string
-	AccessMode        string
-	MaxSitesPerUser   int
-	DevMode           bool
-	FooterLinks       bool
-	RetentionDays     int
-	AllowQuerystring  bool
-	SiteKeyPepper     string
-	RateLimitPerMin   int
-	CountryHeader     string
-	MaxBufferCells    int
-	MaxCellsPerSite   int
+	Port             int
+	Host             string
+	PublicHost       string
+	SessionSecret    []byte
+	OIDCClientID     string
+	OIDCClientSecret string
+	OIDCIssuerURL    string
+	OIDCInternalBase string
+	OIDCRedirectURI  string
+	AccountURL       string
+	DBPath           string
+	AdminUsers       map[string]bool
+	AdminGroup       string
+	RequiredGroup    string
+	AccessMode       string
+	MaxSitesPerUser  int
+	DevMode          bool
+	FooterLinks      bool
+	RetentionDays    int
+	AllowQuerystring bool
+	SiteKeyPepper    string
+	RateLimitPerMin  int
+	CountryHeader    string
+	MaxBufferCells   int
+	MaxCellsPerSite  int
 }
 
 func Load() *Config {
 	cfg := &Config{
-		Port:              getEnvAsInt("ANALYTICSDROP_PORT", 3469),
-		Host:              getEnv("ANALYTICSDROP_HOST", "0.0.0.0"),
-		PublicHost:        getEnv("ANALYTICSDROP_PUBLIC_HOST", "localhost:3469"),
-		OIDCClientID:      getEnv("ANALYTICSDROP_OIDC_CLIENT_ID", ""),
-		OIDCClientSecret:  getEnv("ANALYTICSDROP_OIDC_CLIENT_SECRET", ""),
-		OIDCIssuerURL:     trimDiscoverySuffix(strings.TrimSpace(getEnv("ANALYTICSDROP_OIDC_ISSUER", getEnv("ANALYTICSDROP_OIDC_DISCOVERY_URL", "")))),
-		OIDCInternalBase:  strings.TrimRight(getEnv("ANALYTICSDROP_OIDC_INTERNAL_BASE", ""), "/"),
-		OIDCRedirectURI:   getEnv("ANALYTICSDROP_OIDC_REDIRECT_URI", "http://localhost:3469/auth/callback"),
-		AccountURL:        strings.TrimSpace(getEnv("ANALYTICSDROP_ACCOUNT_URL", "")),
-		AccountSessionURL: strings.TrimSpace(getEnv("ANALYTICSDROP_ACCOUNT_SESSION_URL", "")),
-		DBPath:            getEnv("ANALYTICSDROP_DB_PATH", "./data/analyticsdrop.db"),
-		AdminGroup:        getEnv("ANALYTICSDROP_ADMIN_GROUP", ""),
-		RequiredGroup:     strings.TrimSpace(getEnv("ANALYTICSDROP_REQUIRED_GROUP", "")),
-		MaxSitesPerUser:   max(1, getEnvAsInt("ANALYTICSDROP_MAX_SITES_PER_USER", 5)),
-		DevMode:           getEnvAsBool("ANALYTICSDROP_DEV_MODE", false),
-		FooterLinks:       strings.TrimSpace(getEnv("KAICORP_FOOTER_LINKS", "")) != "",
-		RetentionDays:     getEnvAsInt("ANALYTICSDROP_RETENTION_DAYS", 365),
-		AllowQuerystring:  getEnvAsBool("ANALYTICSDROP_ALLOW_QUERYSTRING", false),
-		SiteKeyPepper:     getEnv("ANALYTICSDROP_SITE_KEY_PEPPER", ""),
-		RateLimitPerMin:   getEnvAsInt("ANALYTICSDROP_RATE_LIMIT_PER_MIN", 120),
-		CountryHeader:     strings.TrimSpace(getEnv("ANALYTICSDROP_COUNTRY_HEADER", "")),
-		MaxBufferCells:    getEnvAsInt("ANALYTICSDROP_MAX_BUFFER_CELLS", 10000),
-		MaxCellsPerSite:   max(1, getEnvAsInt("ANALYTICSDROP_MAX_CELLS_PER_SITE", 2000)),
+		Port:             getEnvAsInt("ANALYTICSDROP_PORT", 3469),
+		Host:             getEnv("ANALYTICSDROP_HOST", "0.0.0.0"),
+		PublicHost:       getEnv("ANALYTICSDROP_PUBLIC_HOST", "localhost:3469"),
+		OIDCClientID:     getEnv("ANALYTICSDROP_OIDC_CLIENT_ID", ""),
+		OIDCClientSecret: getEnv("ANALYTICSDROP_OIDC_CLIENT_SECRET", ""),
+		OIDCIssuerURL:    trimDiscoverySuffix(strings.TrimSpace(getEnv("ANALYTICSDROP_OIDC_ISSUER", getEnv("ANALYTICSDROP_OIDC_DISCOVERY_URL", "")))),
+		OIDCInternalBase: strings.TrimRight(getEnv("ANALYTICSDROP_OIDC_INTERNAL_BASE", ""), "/"),
+		OIDCRedirectURI:  getEnv("ANALYTICSDROP_OIDC_REDIRECT_URI", "http://localhost:3469/auth/callback"),
+		AccountURL:       strings.TrimSpace(getEnv("ANALYTICSDROP_ACCOUNT_URL", "")),
+		DBPath:           getEnv("ANALYTICSDROP_DB_PATH", "./data/analyticsdrop.db"),
+		AdminGroup:       getEnv("ANALYTICSDROP_ADMIN_GROUP", ""),
+		RequiredGroup:    strings.TrimSpace(getEnv("ANALYTICSDROP_REQUIRED_GROUP", "")),
+		MaxSitesPerUser:  max(1, getEnvAsInt("ANALYTICSDROP_MAX_SITES_PER_USER", 5)),
+		DevMode:          getEnvAsBool("ANALYTICSDROP_DEV_MODE", false),
+		FooterLinks:      strings.TrimSpace(getEnv("KAICORP_FOOTER_LINKS", "")) != "",
+		RetentionDays:    getEnvAsInt("ANALYTICSDROP_RETENTION_DAYS", 365),
+		AllowQuerystring: getEnvAsBool("ANALYTICSDROP_ALLOW_QUERYSTRING", false),
+		SiteKeyPepper:    getEnv("ANALYTICSDROP_SITE_KEY_PEPPER", ""),
+		RateLimitPerMin:  getEnvAsInt("ANALYTICSDROP_RATE_LIMIT_PER_MIN", 120),
+		CountryHeader:    strings.TrimSpace(getEnv("ANALYTICSDROP_COUNTRY_HEADER", "")),
+		MaxBufferCells:   getEnvAsInt("ANALYTICSDROP_MAX_BUFFER_CELLS", 10000),
+		// 0 means no per-site cap: only MaxBufferCells bounds the buffer.
+		MaxCellsPerSite: max(0, getEnvAsInt("ANALYTICSDROP_MAX_CELLS_PER_SITE", 2000)),
 	}
 	rawMode := strings.ToLower(strings.TrimSpace(getEnv("ANALYTICSDROP_ACCESS_MODE", "admin")))
 	switch rawMode {
@@ -97,7 +97,26 @@ func Load() *Config {
 	}
 
 	cfg.refuseUnsafeDevMode()
+	if err := cfg.CheckAccess(); err != nil {
+		log.Fatalf("[FATAL] %v. Refusing to start.", err)
+	}
+	if cfg.IsMultiTenant() && cfg.RequiredGroup == "" {
+		log.Println("[WARN] ANALYTICSDROP_ACCESS_MODE=multi without ANALYTICSDROP_REQUIRED_GROUP: any account the provider signs in can create sites.")
+	}
 	return cfg
+}
+
+// CheckAccess refuses an admin-mode server that would let any signed-in
+// account administer: with OIDC on, admin mode needs an admin group or
+// admin users. Only development mode keeps the open rule.
+func (c *Config) CheckAccess() error {
+	if !c.IsOIDCConfigured() || c.DevMode || c.IsMultiTenant() {
+		return nil
+	}
+	if c.AdminGroup == "" && len(c.AdminUsers) == 0 {
+		return errors.New("ANALYTICSDROP_ACCESS_MODE=admin with OIDC needs ANALYTICSDROP_ADMIN_GROUP or ANALYTICSDROP_ADMIN_USERS: otherwise every signed-in account would administer")
+	}
+	return nil
 }
 
 func (c *Config) refuseUnsafeDevMode() {
