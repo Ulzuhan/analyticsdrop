@@ -1,1 +1,108 @@
-{"extends": ["config:recommended"]}
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits"
+  ],
+  "timezone": "Europe/Madrid",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "minimumReleaseAge": "3 days",
+  "internalChecksFilter": "strict",
+  "automergeStrategy": "squash",
+  "packageRules": [
+    {
+      "description": "Group Go module updates into one PR so review is one pass, not ten.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "groupName": "Go modules"
+    },
+    {
+      "description": "A Go major is a migration, not a bump. Never from a bot.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Los runners nativos se quedan en ubuntu-24.04 y ubuntu-24.04-arm; el paso a otra LTS se decide a mano.",
+      "matchDatasources": [
+        "github-runners"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "AU-3: parches, menores y digests entran solos cuando pasa el CI obligatorio de main.",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "AU-3: por debajo de 1.0 una menor puede romper. Van aparte y sin automerge, salvo golang.org/x y Trivy.",
+      "matchCurrentVersion": "/^\\D*0\\./",
+      "matchPackageNames": [
+        "!golang.org/x/**",
+        "!aquasecurity/trivy",
+        "!aquasecurity/trivy-action"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "0.x, a revisar",
+      "automerge": false
+    },
+    {
+      "description": "AU-3: una versión nueva de Node, Python o Go se aprueba en el Dependency Dashboard; sus parches entran solos.",
+      "matchDepNames": [
+        "node",
+        "python",
+        "golang",
+        "go"
+      ],
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "groupName": "versión de lenguaje",
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    },
+    {
+      "description": "AU-3: las mayores no abren PR hasta que se aprueban en el Dependency Dashboard, para que no llenen los huecos.",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "AU-4: create-github-app-token recibe la clave privada de kaicorp-release. Va en su propio grupo y sin automerge: su actualización la mergea una persona.",
+      "matchPackageNames": [
+        "actions/create-github-app-token"
+      ],
+      "groupName": "token de la App de release",
+      "automerge": false
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "labels": [
+      "security"
+    ],
+    "schedule": [
+      "at any time"
+    ]
+  }
+}
