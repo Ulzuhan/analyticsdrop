@@ -27,25 +27,33 @@ func NormalizePath(raw string, allowQuery bool) string {
 	if raw == "" || !strings.HasPrefix(raw, "/") {
 		return "/"
 	}
-	// Truncate by runes, never mid-character.
+	// Guard against extreme inputs before query parsing, truncating by runes.
 	runes := []rune(raw)
-	if len(runes) > 500 {
-		raw = string(runes[:500])
+	if len(runes) > 4096 {
+		raw = string(runes[:4096])
 	}
 	path := raw
 	if i := strings.IndexByte(path, '#'); i >= 0 {
 		path = path[:i]
 	}
+	var query string
 	if i := strings.IndexByte(path, '?'); i >= 0 {
-		q := path[i+1:]
+		query = path[i+1:]
 		path = path[:i]
-		if allowQuery {
-			if kept := stripTrackingQuery(q); kept != "" {
-				path += "?" + kept
-			}
+	}
+	path = strings.TrimRight(path, "/")
+	if path == "" {
+		path = "/"
+	}
+	if allowQuery && query != "" {
+		if kept := stripTrackingQuery(query); kept != "" {
+			path += "?" + kept
 		}
 	}
-	path = strings.TrimSuffix(path, "/")
+	outRunes := []rune(path)
+	if len(outRunes) > 500 {
+		path = string(outRunes[:500])
+	}
 	if path == "" {
 		return "/"
 	}
@@ -103,6 +111,16 @@ func NewLimiter(perMin int) *Limiter {
 }
 
 func (l *Limiter) Allow(key string) bool {
+	return l.AllowWithLimit(key, 0)
+}
+
+// AllowWithLimit enforces the per-key token bucket using perMin when > 0, or
+// the limiter's configured default otherwise.
+func (l *Limiter) AllowWithLimit(key string, perMin int) bool {
+	limit := l.perMin
+	if perMin > 0 {
+		limit = perMin
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -113,13 +131,13 @@ func (l *Limiter) Allow(key string) bool {
 		if len(l.buckets) > 10000 {
 			l.buckets = map[string]*bucket{}
 		}
-		b = &bucket{tokens: float64(l.perMin), last: now}
+		b = &bucket{tokens: float64(limit), last: now}
 		l.buckets[key] = b
 	}
 	elapsed := now.Sub(b.last).Minutes()
-	b.tokens += elapsed * float64(l.perMin)
-	if b.tokens > float64(l.perMin) {
-		b.tokens = float64(l.perMin)
+	b.tokens += elapsed * float64(limit)
+	if b.tokens > float64(limit) {
+		b.tokens = float64(limit)
 	}
 	b.last = now
 	if b.tokens < 1 {
@@ -127,4 +145,14 @@ func (l *Limiter) Allow(key string) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// Evict removes the rate-limit bucket for a deleted site.
+func (l *Limiter) Evict(key string) {
+	if l == nil || key == "" {
+		return
+	}
+	l.mu.Lock()
+	delete(l.buckets, key)
+	l.mu.Unlock()
 }

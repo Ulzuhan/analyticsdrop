@@ -2,7 +2,10 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
+	"html"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -38,11 +41,17 @@ func NewRouter(cfg *config.Config, db *database.DB, authService *auth.AuthServic
 		keyCache: keyCache,
 	}
 	ah := NewAuthHandler(cfg, authService)
+	csrf := http.NewCrossOriginProtection()
+
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	r.Use(securityHeaders)
 	r.Use(noStore)
+	r.Use(redirectTrailingSlash)
 
 	r.Get("/healthz", h.healthz)
+	r.Get("/readyz", h.readyz)
+	r.Get("/privacy/", h.privacy)
 	r.Get("/", h.index)
 	r.Get("/b.js", h.beacon)
 	r.With(corsIngest).Post("/a/e", h.ingest)
@@ -50,20 +59,50 @@ func NewRouter(cfg *config.Config, db *database.DB, authService *auth.AuthServic
 
 	r.Get("/auth/login", ah.Login)
 	r.Get("/auth/callback", ah.Callback)
-	r.Get("/auth/logout", ah.Logout)
+	r.With(csrf.Handler).Post("/auth/logout", ah.Logout)
 	r.Get("/auth/me", ah.Me)
 
 	r.Route("/s", func(r chi.Router) {
-		r.Use(h.requireAdmin)
+		r.Use(csrf.Handler)
+		r.Use(h.requireDashboardAccess)
 		r.Get("/", h.sitesList)
 		r.Post("/", h.sitesCreate)
+		r.Delete("/owner/{sub}", h.sitesDeleteByOwner)
 		r.Get("/{id}", h.sitesDetail)
 		r.Delete("/{id}", h.sitesDelete)
+		r.Post("/{id}/delete", h.sitesDeleteForm)
+		r.Post("/{id}/rotate-key", h.sitesRotateKey)
 	})
 
 	r.Post("/api/auth/backchannel-logout", ah.BackchannelLogout)
 
 	return r
+}
+
+func redirectTrailingSlash(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && (r.URL.Path == "/s" || r.URL.Path == "/privacy") {
+			target := r.URL.Path + "/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if r.URL.Path != "/b.js" {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func corsIngest(next http.Handler) http.Handler {
@@ -97,18 +136,109 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]string{"code": code, "message": message})
 }
 
+func publicBaseURL(publicHost string) string {
+	host := strings.TrimSpace(strings.TrimRight(publicHost, "/"))
+	if host == "" {
+		host = "localhost:3469"
+	}
+	if strings.HasPrefix(host, "http://") || strings.HasPrefix(host, "https://") {
+		return host
+	}
+	lower := strings.ToLower(host)
+	if strings.HasPrefix(lower, "localhost") || strings.HasPrefix(lower, "127.0.0.1") ||
+		strings.HasPrefix(lower, "::1") || strings.HasPrefix(lower, "[::1]") {
+		return "http://" + host
+	}
+	return "https://" + host
+}
+
 func (h *Handler) healthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "analyticsdrop"})
 }
 
-func (h *Handler) index(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) readyz(w http.ResponseWriter, _ *http.Request) {
+	if err := database.CheckReadOnly(h.db); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "not_ready", "service": "analyticsdrop", "sqlite": "unavailable",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status": "ready", "service": "analyticsdrop", "sqlite": "ready",
+	})
+}
+
+func (h *Handler) privacy(w http.ResponseWriter, r *http.Request) {
+	countryStatus := "desactivado"
+	if h.cfg.CountryHeader != "" {
+		countryStatus = "cabecera perimetral ISO-2 (" + h.cfg.CountryHeader + ")"
+	}
+	if wantsJSON(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"service":        "analyticsdrop",
+			"aggregates":     []string{"site_id", "day", "path", "ref_host", "country", "views"},
+			"retention_days": h.cfg.RetentionDays,
+			"country_header": h.cfg.CountryHeader,
+			"cookies":        false,
+			"visitor_ids":    false,
+		})
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(`<!doctype html><html lang="es"><head><meta charset="utf-8">` +
-		`<meta name="viewport" content="width=device-width,initial-scale=1">` +
-		`<title>AnalyticsDrop</title></head><body><h1>AnalyticsDrop</h1>` +
-		`<p>Analítica sin cookies ni identificadores de visitante. Solo agregados.</p>` +
-		`<h2>Medir un sitio</h2>` +
-		`<pre>&lt;script defer src="https://stats.example.com/b.js" ` +
-		`data-sid="&lt;site-id&gt;" data-key="&lt;write-key&gt;"&gt;&lt;/script&gt;</pre>` +
-		`<p>El panel vive en <code>/s/</code> (requiere sesión).</p></body></html>`))
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="es"><head><meta charset="utf-8">`+
+		`<meta name="viewport" content="width=device-width,initial-scale=1">`+
+		`<title>Privacidad — AnalyticsDrop</title><style>%s</style></head><body><main>`+
+		`<nav><a href="/">Inicio</a><a href="/s/">Panel</a></nav>`+
+		`<h1>Privacidad</h1>`+
+		`<p>AnalyticsDrop almacena únicamente contadores agregados diarios. No usa cookies de visitante, no realiza fingerprinting ni guarda direcciones de red o cabeceras del navegador del visitante.</p>`+
+		`<h2>Esquema almacenado</h2>`+
+		`<ul>`+
+		`<li><code>site_id</code>: identificador del sitio</li>`+
+		`<li><code>day</code>: fecha UTC (<code>YYYY-MM-DD</code>)</li>`+
+		`<li><code>path</code>: ruta normalizada (parámetros de seguimiento eliminados)</li>`+
+		`<li><code>ref_host</code>: únicamente el host de origen (sin ruta ni consulta)</li>`+
+		`<li><code>country</code>: %s</li>`+
+		`<li><code>views</code>: contador acumulado</li>`+
+		`</ul>`+
+		`<h2>Retención</h2>`+
+		`<p>Las celdas agregadas se eliminan automáticamente pasado un máximo de <strong>%d días</strong>.</p>`+
+		`%s</main></body></html>`,
+		baseCSS, html.EscapeString(countryStatus), h.cfg.RetentionDays, h.footerHTML())
+}
+
+func (h *Handler) index(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("sso") == "1" && h.cfg.IsOIDCConfigured() {
+		if session, err := h.auth.GetSession(r); err != nil || session == nil {
+			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+			return
+		}
+	}
+	beaconURL := html.EscapeString(publicBaseURL(h.cfg.PublicHost) + "/b.js")
+	accountLink := ""
+	if h.cfg.AccountURL != "" {
+		accountLink = fmt.Sprintf(` <a href="%s">Cuenta</a>`, html.EscapeString(h.cfg.AccountURL))
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="es"><head><meta charset="utf-8">`+
+		`<meta name="viewport" content="width=device-width,initial-scale=1">`+
+		`<title>AnalyticsDrop</title>`+
+		`<style>%s</style></head><body><main>`+
+		`<nav><a href="/s/">Panel</a><a href="/privacy/">Privacidad</a>%s</nav>`+
+		`<h1>AnalyticsDrop</h1>`+
+		`<p>Analítica sin cookies ni identificadores de visitante. Solo agregados.</p>`+
+		`<h2>Medir un sitio</h2>`+
+		`<pre>&lt;script defer src="%s" data-sid="&lt;site-id&gt;" data-key="&lt;write-key&gt;"&gt;&lt;/script&gt;</pre>`+
+		`<p>El panel vive en <a href="/s/"><code>/s/</code></a> (requiere sesión).</p>`+
+		`%s</main></body></html>`, baseCSS, accountLink, beaconURL, h.footerHTML())
+}
+
+func (h *Handler) footerHTML() string {
+	if !h.cfg.FooterLinks {
+		return ""
+	}
+	account := ""
+	if h.cfg.AccountURL != "" {
+		account = fmt.Sprintf(` · <a href="%s">Account</a>`, html.EscapeString(h.cfg.AccountURL))
+	}
+	return fmt.Sprintf(`<footer><a href="https://kaicorplabs.com">KaiCorp Labs</a> · <a href="/privacy/">Privacidad</a>%s</footer>`, account)
 }

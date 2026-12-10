@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -16,10 +17,12 @@ import (
 )
 
 type Site struct {
-	ID        string `json:"id"`
-	Domain    string `json:"domain"`
-	CreatedBy string `json:"created_by"`
-	CreatedAt int64  `json:"created_at"`
+	ID              string `json:"id"`
+	Domain          string `json:"domain"`
+	CreatedBy       string `json:"created_by"`
+	OwnerSub        string `json:"owner_sub,omitempty"`
+	RateLimitPerMin int    `json:"rate_limit_per_min,omitempty"`
+	CreatedAt       int64  `json:"created_at"`
 }
 
 type StatRow struct {
@@ -48,6 +51,9 @@ func KeyHash(pepper, key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ErrInvalidDomain indicates the supplied domain failed validation.
+var ErrInvalidDomain = errors.New("invalid domain")
+
 func normalizeDomain(raw string) (string, error) {
 	d := strings.ToLower(strings.TrimSpace(raw))
 	d = strings.TrimPrefix(d, "https://")
@@ -57,13 +63,13 @@ func normalizeDomain(raw string) (string, error) {
 	}
 	d = strings.TrimSuffix(d, ".")
 	if d == "" {
-		return "", fmt.Errorf("domain is required")
+		return "", fmt.Errorf("%w: domain is required", ErrInvalidDomain)
 	}
 	if len(d) > 253 {
-		return "", fmt.Errorf("domain must be 253 characters or fewer")
+		return "", fmt.Errorf("%w: domain must be 253 characters or fewer", ErrInvalidDomain)
 	}
 	if !strings.Contains(d, ".") && d != "localhost" {
-		return "", fmt.Errorf("domain must contain a dot or be localhost")
+		return "", fmt.Errorf("%w: domain must contain a dot or be localhost", ErrInvalidDomain)
 	}
 	return d, nil
 }
@@ -72,9 +78,18 @@ func normalizeDomain(raw string) (string, error) {
 // once, at creation: it is never stored and cannot be recovered later.
 // Only its hash is persisted.
 func CreateSite(db *DB, domain, createdBy, pepper string) (*Site, string, error) {
+	return CreateSiteWithOwner(db, domain, "", createdBy, pepper, 0)
+}
+
+// CreateSiteWithOwner mints a site bound to an immutable OIDC owner subject (`ownerSub`)
+// and an optional per-site rate limit override (`rateLimitPerMin`).
+func CreateSiteWithOwner(db *DB, domain, ownerSub, createdBy, pepper string, rateLimitPerMin int) (*Site, string, error) {
 	d, err := normalizeDomain(domain)
 	if err != nil {
 		return nil, "", err
+	}
+	if rateLimitPerMin < 0 {
+		rateLimitPerMin = 0
 	}
 	keyBytes := make([]byte, 32)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -82,29 +97,26 @@ func CreateSite(db *DB, domain, createdBy, pepper string) (*Site, string, error)
 	}
 	key := hex.EncodeToString(keyBytes)
 	s := &Site{
-		ID:        uuid.NewString(),
-		Domain:    d,
-		CreatedBy: createdBy,
-		CreatedAt: time.Now().Unix(),
+		ID:              uuid.NewString(),
+		Domain:          d,
+		CreatedBy:       createdBy,
+		OwnerSub:        ownerSub,
+		RateLimitPerMin: rateLimitPerMin,
+		CreatedAt:       time.Now().Unix(),
 	}
-	_, err = db.Exec(`INSERT INTO site(id, domain, write_key_hash, created_by, created_at)
-		VALUES(?, ?, ?, ?, ?)`, s.ID, s.Domain, KeyHash(pepper, key), s.CreatedBy, s.CreatedAt)
+	_, err = db.Exec(`INSERT INTO site(id, domain, write_key_hash, created_by, owner_sub, rate_limit_per_min, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`, s.ID, s.Domain, KeyHash(pepper, key), s.CreatedBy, s.OwnerSub, s.RateLimitPerMin, s.CreatedAt)
 	if err != nil {
 		return nil, "", err
 	}
 	return s, key, nil
 }
 
-func ListSites(db *DB) ([]*Site, error) {
-	rows, err := db.Query(`SELECT id, domain, created_by, created_at FROM site ORDER BY created_at ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+func scanSites(rows *sql.Rows) ([]*Site, error) {
 	var out []*Site
 	for rows.Next() {
 		var s Site
-		if err := rows.Scan(&s.ID, &s.Domain, &s.CreatedBy, &s.CreatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.Domain, &s.CreatedBy, &s.OwnerSub, &s.RateLimitPerMin, &s.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &s)
@@ -112,10 +124,34 @@ func ListSites(db *DB) ([]*Site, error) {
 	return out, rows.Err()
 }
 
+func ListSites(db *DB) ([]*Site, error) {
+	rows, err := db.Query(`SELECT id, domain, created_by, owner_sub, rate_limit_per_min, created_at FROM site ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSites(rows)
+}
+
+func ListSitesByOwner(db *DB, ownerSub string) ([]*Site, error) {
+	rows, err := db.Query(`SELECT id, domain, created_by, owner_sub, rate_limit_per_min, created_at FROM site WHERE owner_sub = ? ORDER BY created_at ASC`, ownerSub)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSites(rows)
+}
+
+func CountSitesByOwner(db *DB, ownerSub string) (int, error) {
+	var n int
+	err := db.QueryRow(`SELECT COUNT(*) FROM site WHERE owner_sub = ?`, ownerSub).Scan(&n)
+	return n, err
+}
+
 func GetSite(db *DB, id string) (*Site, error) {
 	var s Site
-	err := db.QueryRow(`SELECT id, domain, created_by, created_at FROM site WHERE id = ?`, id).
-		Scan(&s.ID, &s.Domain, &s.CreatedBy, &s.CreatedAt)
+	err := db.QueryRow(`SELECT id, domain, created_by, owner_sub, rate_limit_per_min, created_at FROM site WHERE id = ?`, id).
+		Scan(&s.ID, &s.Domain, &s.CreatedBy, &s.OwnerSub, &s.RateLimitPerMin, &s.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -124,12 +160,30 @@ func GetSite(db *DB, id string) (*Site, error) {
 
 func GetSiteByKeyHash(db *DB, hash string) (*Site, error) {
 	var s Site
-	err := db.QueryRow(`SELECT id, domain, created_by, created_at FROM site WHERE write_key_hash = ?`, hash).
-		Scan(&s.ID, &s.Domain, &s.CreatedBy, &s.CreatedAt)
+	err := db.QueryRow(`SELECT id, domain, created_by, owner_sub, rate_limit_per_min, created_at FROM site WHERE write_key_hash = ?`, hash).
+		Scan(&s.ID, &s.Domain, &s.CreatedBy, &s.OwnerSub, &s.RateLimitPerMin, &s.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &s, nil
+}
+
+// RotateSiteKey mints a fresh write key for an existing site without touching
+// historical aggregate cells. The plaintext key is returned once and never stored.
+func RotateSiteKey(db *DB, id, pepper string) (string, error) {
+	keyBytes := make([]byte, 32)
+	if _, err := rand.Read(keyBytes); err != nil {
+		return "", fmt.Errorf("could not generate write key: %w", err)
+	}
+	key := hex.EncodeToString(keyBytes)
+	res, err := db.Exec(`UPDATE site SET write_key_hash = ? WHERE id = ?`, KeyHash(pepper, key), id)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", sql.ErrNoRows
+	}
+	return key, nil
 }
 
 func DeleteSite(db *DB, id string) error {
@@ -141,6 +195,60 @@ func DeleteSite(db *DB, id string) error {
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// DeleteSitesByOwner deletes every site belonging to ownerSub inside an
+// immediate write transaction and returns the deleted site IDs for cache eviction.
+func DeleteSitesByOwner(db *DB, ownerSub string) ([]string, error) {
+	if ownerSub == "" {
+		return nil, nil
+	}
+	tx, err := db.BeginImmediate()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id FROM site WHERE owner_sub = ?`, ownerSub)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(ids) == 0 {
+		return nil, tx.Commit()
+	}
+	if _, err := tx.Exec(`DELETE FROM site WHERE owner_sub = ?`, ownerSub); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// CheckReadOnly verifies SQLite is readable via a read-only transaction.
+func CheckReadOnly(db *DB) error {
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var ok int
+	return tx.QueryRow(`SELECT 1`).Scan(&ok)
 }
 
 // RecordView increments exactly one aggregate cell. There is no per-view
@@ -268,13 +376,17 @@ func execViewsBatch(db *DB, items []AggregatedView) error {
 	return tx.Commit()
 }
 
-func topN(db *DB, siteID, startDay, col string) ([]StatRow, error) {
+type queryer interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+func topN(q queryer, siteID, startDay, col string) ([]StatRow, error) {
 	// Column is internal, never user input.
 	allowed := map[string]bool{"path": true, "ref_host": true, "country": true}
 	if !allowed[col] {
 		return nil, fmt.Errorf("invalid stats column")
 	}
-	rows, err := db.Query(fmt.Sprintf(`SELECT %s, SUM(views) FROM day_stat
+	rows, err := q.Query(fmt.Sprintf(`SELECT %s, SUM(views) FROM day_stat
 		WHERE site_id = ? AND day >= ? GROUP BY %s ORDER BY 2 DESC LIMIT 20`, col, col),
 		siteID, startDay)
 	if err != nil {
@@ -292,8 +404,8 @@ func topN(db *DB, siteID, startDay, col string) ([]StatRow, error) {
 	return out, rows.Err()
 }
 
-// Stats aggregates the window ending today (UTC). Missing days are
-// returned as zeros so charts never have holes.
+// Stats aggregates the window ending today (UTC) in a single read-only
+// snapshot transaction. Missing days are returned as zeros so charts never have holes.
 func Stats(db *DB, siteID string, days int, now time.Time) (*SiteStats, error) {
 	if days != 7 && days != 30 && days != 90 {
 		days = 30
@@ -301,21 +413,27 @@ func Stats(db *DB, siteID string, days int, now time.Time) (*SiteStats, error) {
 	today := now.UTC()
 	startDay := today.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
 
-	paths, err := topN(db, siteID, startDay, "path")
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	refs, err := topN(db, siteID, startDay, "ref_host")
+	defer tx.Rollback()
+
+	paths, err := topN(tx, siteID, startDay, "path")
 	if err != nil {
 		return nil, err
 	}
-	countries, err := topN(db, siteID, startDay, "country")
+	refs, err := topN(tx, siteID, startDay, "ref_host")
+	if err != nil {
+		return nil, err
+	}
+	countries, err := topN(tx, siteID, startDay, "country")
 	if err != nil {
 		return nil, err
 	}
 
 	byDay := map[string]int{}
-	rows, err := db.Query(`SELECT day, SUM(views) FROM day_stat
+	rows, err := tx.Query(`SELECT day, SUM(views) FROM day_stat
 		WHERE site_id = ? AND day >= ? GROUP BY day`, siteID, startDay)
 	if err != nil {
 		return nil, err

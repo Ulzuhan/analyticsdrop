@@ -19,7 +19,7 @@ import (
 )
 
 func main() {
-	log.Println("AnalyticsDrop v0.3.0 — Milestone 2 (OIDC groups + back-channel)")
+	log.Println("AnalyticsDrop v0.4.0 — Dual-mode (admin + multi-tenant) & CI/CD v2")
 
 	cfg := config.Load()
 
@@ -33,7 +33,7 @@ func main() {
 
 	flusherCtx, cancelFlusher := context.WithCancel(context.Background())
 	defer cancelFlusher()
-	flusher := services.NewBatchFlusher(flusherCtx, db, time.Second, 500)
+	flusher := services.NewBatchFlusherWithLimits(flusherCtx, db, time.Second, 500, cfg.MaxBufferCells, cfg.MaxCellsPerSite)
 
 	router := handlers.NewRouter(cfg, db, auth.NewAuthService(cfg, db), flusher, keyCache)
 

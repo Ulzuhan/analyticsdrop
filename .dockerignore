@@ -3,4 +3,12 @@ node_modules
 bin
 data
 *.db*
+*.out
 .env
+.cache
+.gocache
+.gomodcache
+.modcache
+.local_mod
+.agents
+.github
