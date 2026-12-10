@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925efd2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
           cache: true
@@ -171,6 +171,7 @@ jobs:
           ARM64_ROLLBACK_IMAGE: ${{ needs.oci-arm64.outputs.rollback }}
         run: |
           test "$AMD64_SOURCE" = "$ARM64_SOURCE"
+          # Both architectures must have been tested against the same previous release.
           [[ -n "$ANALYTICSDROP_ROLLBACK_IMAGE" && "$ANALYTICSDROP_ROLLBACK_IMAGE" == "$ARM64_ROLLBACK_IMAGE" ]]
           sudo apt-get update -qq
           sudo apt-get install --no-install-recommends -y skopeo
@@ -202,7 +203,7 @@ jobs:
   artifact-roundtrip:
     needs: oci-merge
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,8 +219,10 @@ jobs:
           SOURCE: ${{ needs.oci-merge.outputs.source }}
           ANALYTICSDROP_ROLLBACK_IMAGE: ${{ needs.oci-merge.outputs.rollback }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y skopeo
+          # A slow mirror once hung apt-get past the job limit: bound each call and retry instead.
+          apt=(sudo timeout 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30)
+          "${apt[@]}" update -qq
+          "${apt[@]}" install --no-install-recommends -y skopeo
           test "$(cat "$RUNNER_TEMP/transfer/analyticsdrop-oci-source.txt")" = "$SOURCE"
           test "$(cat "$RUNNER_TEMP/transfer/analyticsdrop-oci-digest.txt")" = "$DIGEST"
           tar -C "$RUNNER_TEMP/transfer" -xf "$RUNNER_TEMP/transfer/analyticsdrop-oci.tar"

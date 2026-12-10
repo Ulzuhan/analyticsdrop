@@ -1,7 +1,7 @@
 # AnalyticsDrop — self-hosting example.
 #
 # Hardened by default. Pin by digest in production:
-#   image: ghcr.io/ulzuhan/analyticsdrop:0.1.0@sha256:<digest>
+#   image: ghcr.io/ulzuhan/analyticsdrop:0.4.0@sha256:<digest>
 #
 # Do NOT add X-Forwarded-For at the proxy: this service promises
 # never to read a visitor address, and forwarding it only creates
@@ -9,7 +9,8 @@
 
 services:
   analyticsdrop:
-    image: ghcr.io/ulzuhan/analyticsdrop:latest
+    # Releases publish version tags only; `latest` is never moved.
+    image: ghcr.io/ulzuhan/analyticsdrop:0.4.0
     container_name: analyticsdrop
     restart: unless-stopped
     init: true

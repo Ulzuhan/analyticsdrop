@@ -23,4 +23,4 @@ clean:
 	rm -rf $(BUILD_DIR) *.db *.db-journal *.db-wal *.db-shm data/
 
 docker-build:
-	docker build -t ghcr.io/ulzuhan/analyticsdrop:latest .
+	docker build -t analyticsdrop:dev .
