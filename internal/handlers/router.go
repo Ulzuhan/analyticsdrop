@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -45,7 +46,7 @@ func NewRouter(cfg *config.Config, db *database.DB, authService *auth.AuthServic
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(securityHeaders)
+	r.Use(securityHeaders(cfg))
 	r.Use(noStore)
 	r.Use(redirectTrailingSlash)
 
@@ -93,16 +94,33 @@ func redirectTrailingSlash(next http.Handler) http.Handler {
 	})
 }
 
-func securityHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("X-Frame-Options", "DENY")
-		if r.URL.Path != "/b.js" {
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+func securityHeaders(cfg *config.Config) func(http.Handler) http.Handler {
+	csp := "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action " + formAction(cfg) +
+		"; frame-ancestors 'none'; base-uri 'none'"
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("X-Frame-Options", "DENY")
+			if r.URL.Path != "/b.js" {
+				w.Header().Set("Content-Security-Policy", csp)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// formAction allows the provider's origin besides our own: a form posted
+// after the session expired is redirected to sign in, and browsers apply
+// form-action to every hop of that redirect.
+func formAction(cfg *config.Config) string {
+	sources := "'self'"
+	if cfg.IsOIDCConfigured() {
+		if u, err := url.Parse(cfg.OIDCIssuerURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+			sources += " " + u.Scheme + "://" + u.Host
 		}
-		next.ServeHTTP(w, r)
-	})
+	}
+	return sources
 }
 
 func corsIngest(next http.Handler) http.Handler {
@@ -207,11 +225,15 @@ func (h *Handler) privacy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) index(w http.ResponseWriter, r *http.Request) {
+	// Another KaiCorp Labs tool sent a signed-in visitor: go straight to the
+	// dashboard, through sign-in when this browser has no session here yet.
 	if r.URL.Query().Get("sso") == "1" && h.cfg.IsOIDCConfigured() {
 		if session, err := h.auth.GetSession(r); err != nil || session == nil {
 			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
 			return
 		}
+		http.Redirect(w, r, "/s/", http.StatusSeeOther)
+		return
 	}
 	beaconURL := html.EscapeString(publicBaseURL(h.cfg.PublicHost) + "/b.js")
 	accountLink := ""

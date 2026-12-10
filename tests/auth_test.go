@@ -316,6 +316,8 @@ func TestLoginWithoutOIDC(t *testing.T) {
 	}
 }
 
+// The router's open rule for admin mode without admin group or users. Outside
+// development config.Load refuses that configuration (TestCheckAccessRefusesOpenAdmin).
 func TestOpenAdminBootstrapRule(t *testing.T) {
 	fp := newFakeProvider(t)
 	fp.groups = []string{}
