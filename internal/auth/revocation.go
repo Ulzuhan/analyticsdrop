@@ -42,13 +42,21 @@ func (a *AuthService) authorizeWithProvider(ctx context.Context, provider *oidc.
 		return errAccessRevoked
 	}
 	var claims struct {
-		Groups []string `json:"groups"`
+		Groups *[]string `json:"groups"`
 	}
 	if err := info.Claims(&claims); err != nil {
 		return errAccessRevoked
 	}
-	groups := claims.Groups
-	if len(groups) == 0 {
+	// When UserInfo carries the claim it is the answer, even empty: an empty
+	// list means the person was removed from every group. Only when the claim
+	// is absent (GoTrue answers UserInfo with `sub` alone) do the groups come
+	// from the access token, which is the snapshot of the sign-in. With such a
+	// provider a removal takes effect when the provider revokes the token or
+	// the session, as Account does on revocation.
+	var groups []string
+	if claims.Groups != nil {
+		groups = *claims.Groups
+	} else {
 		groups = groupsFromAccessToken(token.AccessToken)
 	}
 	if reqGroup := strings.TrimSpace(a.cfg.RequiredGroup); reqGroup != "" {
