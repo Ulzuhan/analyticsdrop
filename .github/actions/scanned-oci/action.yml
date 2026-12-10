@@ -70,11 +70,18 @@ runs:
         cache-from: type=gha,scope=${{ inputs.arch }}
         cache-to: type=gha,mode=max,scope=${{ inputs.arch }}
         no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
+        # The runtime stage's apk upgrade depends on the day it runs, not on the
+        # repository: a cached layer ships the Alpine packages of the last time
+        # it was built and the scan below stops it with fixes already published.
+        # Only the build stages, keyed by lockfile and source, are reused. Tags
+        # already build everything without cache, and buildx refuses --no-cache
+        # together with --no-cache-filter: the filter applies only outside tags.
+        no-cache-filters: ${{ !startsWith(github.ref, 'refs/tags/') && 'runtime' || '' }}
     - name: Trivy before any registry write, blocking HIGH/CRITICAL
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         input: ${{ runner.temp }}/analyticsdrop.oci
-        version: v0.75.0
+        version: v0.77.0
         scanners: vuln
         format: table
         exit-code: '1'
