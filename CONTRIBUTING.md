@@ -1,15 +1,20 @@
 # Contributing
 
-Go 1.27+. No CGO — SQLite driver is pure Go.
+Go 1.27 or later. No CGO: the SQLite driver is pure Go.
 
 ```bash
-cp .env.example .env
-make run
+ANALYTICSDROP_DEV_MODE=true ANALYTICSDROP_HOST=127.0.0.1 make run
 ```
 
-Before PR: `make test`, `gofmt -l .` empty, `go vet ./...`. Commits follow
-Conventional Commits. Tests live in `tests/` as black-box.
+Before a pull request:
 
-Extra rule for this repo: anything that needs per-visitor state needs a
-different design, not an exception. Visitor IPs, User-Agents and full
-referrers are never stored.
+- `make test`, `gofmt -l .` empty and `go vet ./...`;
+- `python3 -m unittest discover -s scripts/tests` when you touch `scripts/`
+  or the workflows.
+
+Commits follow Conventional Commits. Go tests live in `tests/` and treat the
+service as a black box.
+
+One rule specific to this repository: anything that needs per-visitor state
+needs a different design, not an exception. Visitor addresses, User-Agents
+and full referrers are never stored, and CI fails if the code reads them.

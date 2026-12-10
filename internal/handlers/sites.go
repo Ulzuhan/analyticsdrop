@@ -19,40 +19,6 @@ import (
 
 type sessionKey struct{}
 
-const baseCSS = `
-:root{color-scheme:light dark;--bg:#fff;--fg:#111827;--muted:#6b7280;--border:#e5e7eb;--surface:#f9fafb;--accent:#2563eb;--danger:#dc2626}
-@media (prefers-color-scheme:dark){:root{--bg:#0b0f17;--fg:#f3f4f6;--muted:#9ca3af;--border:#1f2937;--surface:#111827;--accent:#60a5fa;--danger:#f87171}}
-*{box-sizing:border-box}
-body{margin:0;padding:24px 16px;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);line-height:1.5}
-main{max-width:860px;margin:0 auto}
-nav{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:24px;padding-bottom:12px;border-bottom:1px solid var(--border);font-size:14px}
-nav form{margin:0;margin-left:auto}
-footer{margin-top:36px;padding-top:14px;border-top:1px solid var(--border);font-size:13px;color:var(--muted)}
-a{color:var(--accent);text-decoration:none}
-a:hover{text-decoration:underline}
-h1{margin:0 0 8px;font-size:24px}
-h2{margin:28px 0 10px;font-size:17px}
-pre,code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:var(--surface);border-radius:4px}
-code{padding:2px 5px}
-pre{padding:12px;overflow-x:auto;border:1px solid var(--border)}
-table{width:100%;border-collapse:collapse;margin-top:8px}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);font-size:14px}
-th{color:var(--muted);font-weight:600}
-td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;width:90px}
-.bar-cell{width:45%}
-.bar{height:10px;background:var(--accent);border-radius:3px;min-width:2px}
-form.inline{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
-.actions{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}
-.actions form{margin:0}
-input[type=text]{padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);min-width:240px}
-button{padding:7px 14px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--fg);cursor:pointer;font-size:13px}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-button.danger{border-color:var(--danger);color:var(--danger)}
-.warn{padding:12px;border:1px solid var(--border);border-left:4px solid var(--accent);background:var(--surface);border-radius:6px;margin:12px 0}
-`
-
-const logoutFormHTML = `<form method="post" action="/auth/logout"><button type="submit">Cerrar sesión</button></form>`
-
 // requireDashboardAccess enforces a live OIDC session (plus admin rights in
 // "admin" access mode, or RequiredGroup membership in "multi" access mode).
 func (h *Handler) requireDashboardAccess(next http.Handler) http.Handler {
@@ -70,6 +36,12 @@ func (h *Handler) requireDashboardAccess(next http.Handler) http.Handler {
 		sessCopy := *session
 		sessCopy.IsAdmin = isAdmin
 		if !h.cfg.IsMultiTenant() && !isAdmin {
+			if wantsHTML(r) {
+				h.errorPage(w, r, http.StatusForbidden,
+					"You are signed in as "+session.Username+", and that account is not one of this dashboard's administrators.",
+					`<form class="inline" method="post" action="/auth/logout"><button type="submit">Sign out</button></form> to use another account.`)
+				return
+			}
 			writeError(w, http.StatusForbidden, "forbidden", "administration requires the admin group")
 			return
 		}
@@ -103,14 +75,6 @@ func wantsJSON(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept"), "application/json")
 }
 
-func (h *Handler) navLinksHTML() string {
-	account := ""
-	if h.cfg.AccountURL != "" {
-		account = fmt.Sprintf(`<a href="%s">Cuenta</a>`, html.EscapeString(h.cfg.AccountURL))
-	}
-	return `<a href="/privacy/">Privacidad</a>` + account
-}
-
 func (h *Handler) sitesList(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r)
 	var sites []*database.Site
@@ -121,7 +85,7 @@ func (h *Handler) sitesList(w http.ResponseWriter, r *http.Request) {
 		sites, err = database.ListSitesByOwner(h.db, sess.UserID)
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not list sites")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not list sites")
 		return
 	}
 	if wantsJSON(r) {
@@ -132,50 +96,36 @@ func (h *Handler) sitesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `<!doctype html><html lang="es"><head><meta charset="utf-8">`+
-		`<meta name="viewport" content="width=device-width,initial-scale=1">`+
-		`<title>Sites — AnalyticsDrop</title><style>%s</style></head><body><main>`+
-		`<nav><a href="/">Inicio</a>%s%s</nav>`+
-		`<h1>Sites</h1>`+
-		`<form class="inline" method="post" action="/s/">`+
-		`<input type="text" name="domain" placeholder="example.com" required>`+
-		`<button class="primary" type="submit">Crear sitio</button></form>`,
-		baseCSS, h.navLinksHTML(), logoutFormHTML)
+	b.WriteString(`<h1>Sites</h1>` +
+		`<form class="create" method="post" action="/s/"><label>Domain<input type="text" name="domain" placeholder="example.com" required></label>` +
+		`<button class="primary" type="submit">Create site</button></form>`)
 	if len(sites) == 0 {
-		b.WriteString(`<p>Sin sitios todavía.</p>`)
+		b.WriteString(`<p class="muted">No sites yet.</p>`)
 	} else {
-		b.WriteString(`<table><thead><tr><th>Dominio</th><th>ID</th><th>Detalle</th></tr></thead><tbody>`)
+		b.WriteString(`<div class="table-wrap"><table><thead><tr><th>Domain</th><th>Site ID</th></tr></thead><tbody>`)
 		for _, s := range sites {
-			fmt.Fprintf(&b, `<tr><td>%s</td><td><code>%s</code></td><td><a href="/s/%s">ver</a></td></tr>`,
-				html.EscapeString(s.Domain), html.EscapeString(s.ID), html.EscapeString(s.ID))
+			fmt.Fprintf(&b, `<tr><td><a href="/s/%s">%s</a></td><td><code>%s</code></td></tr>`,
+				html.EscapeString(s.ID), html.EscapeString(s.Domain), html.EscapeString(s.ID))
 		}
-		b.WriteString(`</tbody></table>`)
+		b.WriteString(`</tbody></table></div>`)
 	}
-	fmt.Fprintf(&b, `%s</main></body></html>`, h.footerHTML())
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(b.String()))
+	h.dashboardPage(w, r, http.StatusOK, "Sites", b.String())
 }
 
 type siteInput struct {
 	Domain string `json:"domain"`
 }
 
-func (h *Handler) renderKeyResultHTML(w http.ResponseWriter, status int, title string, s *database.Site, key string) {
-	beaconURL := html.EscapeString(publicBaseURL(h.cfg.PublicHost) + "/b.js")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="es"><head><meta charset="utf-8">`+
-		`<meta name="viewport" content="width=device-width,initial-scale=1">`+
-		`<title>%s — AnalyticsDrop</title><style>%s</style></head><body><main>`+
-		`<nav><a href="/s/">← Sitios</a><a href="/s/%s">Ver detalle</a>%s%s</nav>`+
-		`<h1>%s</h1>`+
-		`<div class="warn"><strong>Write key (se muestra una sola vez):</strong><br><code>%s</code></div>`+
-		`<h2>Snippet</h2>`+
-		`<pre>&lt;script defer src="%s" data-sid="%s" data-key="%s"&gt;&lt;/script&gt;</pre>`+
-		`%s</main></body></html>`,
-		html.EscapeString(title), baseCSS, html.EscapeString(s.ID), h.navLinksHTML(), logoutFormHTML,
-		html.EscapeString(s.Domain), html.EscapeString(key), beaconURL,
-		html.EscapeString(s.ID), html.EscapeString(key), h.footerHTML())
+// renderKeyResultHTML shows a write key the only time it exists in clear.
+func (h *Handler) renderKeyResultHTML(w http.ResponseWriter, r *http.Request, status int, title string, s *database.Site, key string) {
+	body := `<h1>` + html.EscapeString(title) + `</h1>` +
+		`<p class="lede">` + html.EscapeString(s.Domain) + ` · <code>` + html.EscapeString(s.ID) + `</code></p>` +
+		`<div class="notice"><strong>Write key, shown only now:</strong><br><code>` + html.EscapeString(key) + `</code><br>` +
+		`It is never stored in clear. If you lose it, rotate the key and update the tag.</div>` +
+		`<h2>Tag for every page of the site</h2>` +
+		`<pre><code>` + beaconTag(h.cfg.PublicHost, s.ID, key) + `</code></pre>` +
+		`<p><a href="/s/` + html.EscapeString(s.ID) + `">Open the site's numbers</a></p>`
+	h.dashboardPage(w, r, status, title, body)
 }
 
 // sitesCreate mints a site and shows its write key exactly once. There
@@ -186,13 +136,13 @@ func (h *Handler) sitesCreate(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if isForm {
 		if err := r.ParseForm(); err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", "invalid form body")
+			h.fail(w, r, http.StatusBadRequest, "bad_request", "invalid form body")
 			return
 		}
 		in.Domain = r.PostForm.Get("domain")
 	} else {
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+			h.fail(w, r, http.StatusBadRequest, "bad_request", "invalid JSON body")
 			return
 		}
 	}
@@ -205,11 +155,11 @@ func (h *Handler) sitesCreate(w http.ResponseWriter, r *http.Request) {
 		if !sess.IsAdmin {
 			count, err := database.CountSitesByOwner(h.db, ownerSub)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, "internal", "could not verify site quota")
+				h.fail(w, r, http.StatusInternalServerError, "internal", "could not verify site quota")
 				return
 			}
 			if count >= h.cfg.MaxSitesPerUser {
-				writeError(w, http.StatusForbidden, "site_limit_reached", "maximum number of sites per user reached")
+				h.fail(w, r, http.StatusForbidden, "site_limit_reached", "maximum number of sites per user reached")
 				return
 			}
 		}
@@ -218,16 +168,16 @@ func (h *Handler) sitesCreate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case strings.Contains(err.Error(), "UNIQUE constraint failed"):
-			writeError(w, http.StatusConflict, "domain_exists", "a site with that domain already exists")
+			h.fail(w, r, http.StatusConflict, "domain_exists", "a site with that domain already exists")
 		case errors.Is(err, database.ErrInvalidDomain):
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			h.fail(w, r, http.StatusBadRequest, "bad_request", err.Error())
 		default:
-			writeError(w, http.StatusInternalServerError, "internal", "could not create site")
+			h.fail(w, r, http.StatusInternalServerError, "internal", "could not create site")
 		}
 		return
 	}
 	if isForm {
-		h.renderKeyResultHTML(w, http.StatusCreated, "Sitio creado", s, key)
+		h.renderKeyResultHTML(w, r, http.StatusCreated, "Site created", s, key)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{
@@ -240,11 +190,11 @@ func (h *Handler) sitesDetail(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r)
 	s, err := database.GetSite(h.db, chi.URLParam(r, "id"))
 	if err == sql.ErrNoRows || (err == nil && !canAccessSite(sess, s)) {
-		writeError(w, http.StatusNotFound, "not_found", "no such site")
+		h.fail(w, r, http.StatusNotFound, "not_found", "no such site")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not read site")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not read site")
 		return
 	}
 	days := 30
@@ -256,7 +206,7 @@ func (h *Handler) sitesDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := database.Stats(h.db, s.ID, days, time.Now())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not read stats")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not read stats")
 		return
 	}
 	if wantsJSON(r) {
@@ -268,25 +218,25 @@ func (h *Handler) sitesDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `<!doctype html><html lang="es"><head><meta charset="utf-8">`+
-		`<meta name="viewport" content="width=device-width,initial-scale=1">`+
-		`<title>%s — AnalyticsDrop</title><style>%s</style></head><body><main>`+
-		`<nav><a href="/s/">← Sitios</a><span>Rango: <a href="?from=7">7d</a> · <a href="?from=30">30d</a> · <a href="?from=90">90d</a></span>%s%s</nav>`+
-		`<h1>%s</h1><p>%d visitas (últimos %d días)</p>`+
-		`<div class="actions">`+
-		`<form method="post" action="/s/%s/rotate-key"><button type="submit">Rotar write key</button></form>`+
-		`<form method="post" action="/s/%s/delete"><button class="danger" type="submit">Eliminar sitio</button></form>`+
-		`</div>`,
-		html.EscapeString(s.Domain), baseCSS, h.navLinksHTML(), logoutFormHTML,
-		html.EscapeString(s.Domain), st.Total, days,
-		html.EscapeString(s.ID), html.EscapeString(s.ID))
-	renderRows := func(title string, rows []database.StatRow, emptyLabel string) {
-		fmt.Fprintf(&b, `<h2>%s</h2>`, html.EscapeString(title))
+	id := html.EscapeString(s.ID)
+	b.WriteString(`<h1>` + html.EscapeString(s.Domain) + `</h1>`)
+	fmt.Fprintf(&b, `<p class="lede">%d views in the last %d days · <code>%s</code></p>`, st.Total, days, id)
+	b.WriteString(`<nav class="range" aria-label="Period">`)
+	for _, d := range []int{7, 30, 90} {
+		current := ""
+		if d == days {
+			current = ` aria-current="page"`
+		}
+		fmt.Fprintf(&b, `<a href="?from=%d"%s>%d days</a>`, d, current, d)
+	}
+	b.WriteString(`</nav>`)
+	renderRows := func(title, column string, rows []database.StatRow, emptyLabel string) {
+		b.WriteString(`<h2>` + html.EscapeString(title) + `</h2>`)
 		if len(rows) == 0 {
-			b.WriteString(`<p>Sin datos todavía.</p>`)
+			b.WriteString(`<p class="muted">No data yet.</p>`)
 			return
 		}
-		b.WriteString(`<table><thead><tr><th></th><th class="num">Visitas</th></tr></thead><tbody>`)
+		b.WriteString(`<div class="table-wrap"><table><thead><tr><th>` + column + `</th><th class="num">Views</th></tr></thead><tbody>`)
 		for _, row := range rows {
 			label := row.Label
 			if label == "" {
@@ -295,18 +245,18 @@ func (h *Handler) sitesDetail(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&b, `<tr><td><code>%s</code></td><td class="num">%d</td></tr>`,
 				html.EscapeString(label), row.Views)
 		}
-		b.WriteString(`</tbody></table>`)
+		b.WriteString(`</tbody></table></div>`)
 	}
-	renderRows("Páginas", st.TopPaths, "(desconocido)")
-	renderRows("Orígenes", st.TopRefs, "(directo)")
-	renderRows("Países", st.TopCountries, "(sin resolver)")
+	renderRows("Pages", "Path", st.TopPaths, "(unknown)")
+	renderRows("Referrers", "Host", st.TopRefs, "(direct)")
+	renderRows("Countries", "Country", st.TopCountries, "(unknown)")
 	maxViews := 0
 	for _, d := range st.Series {
 		if d.Views > maxViews {
 			maxViews = d.Views
 		}
 	}
-	b.WriteString(`<h2>Por día</h2><table><thead><tr><th>Día</th><th class="num">Visitas</th><th class="bar-cell"></th></tr></thead><tbody>`)
+	b.WriteString(`<h2>By day</h2><div class="table-wrap"><table><thead><tr><th>Day</th><th class="num">Views</th><th class="bar-cell"><span class="muted">Share of the busiest day</span></th></tr></thead><tbody>`)
 	for _, d := range st.Series {
 		barHTML := ""
 		if maxViews > 0 && d.Views > 0 {
@@ -319,9 +269,13 @@ func (h *Handler) sitesDetail(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, `<tr><td>%s</td><td class="num">%d</td><td class="bar-cell">%s</td></tr>`,
 			html.EscapeString(d.Day), d.Views, barHTML)
 	}
-	fmt.Fprintf(&b, `</tbody></table>%s</main></body></html>`, h.footerHTML())
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(b.String()))
+	b.WriteString(`</tbody></table></div>`)
+	b.WriteString(`<h2>Manage</h2><div class="actions">` +
+		`<form method="post" action="/s/` + id + `/rotate-key"><button type="submit">Rotate the write key</button></form>` +
+		`<details><summary>Delete the site…</summary><p>This deletes the site and all its counts. It cannot be undone.</p>` +
+		`<form method="post" action="/s/` + id + `/delete"><button class="danger" type="submit">Delete for good</button></form></details>` +
+		`</div>`)
+	h.dashboardPage(w, r, http.StatusOK, s.Domain, b.String())
 }
 
 func (h *Handler) sitesRotateKey(w http.ResponseWriter, r *http.Request) {
@@ -329,27 +283,27 @@ func (h *Handler) sitesRotateKey(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	s, err := database.GetSite(h.db, id)
 	if err == sql.ErrNoRows || (err == nil && !canAccessSite(sess, s)) {
-		writeError(w, http.StatusNotFound, "not_found", "no such site")
+		h.fail(w, r, http.StatusNotFound, "not_found", "no such site")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not read site")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not read site")
 		return
 	}
 	newKey, err := database.RotateSiteKey(h.db, s.ID, h.cfg.SiteKeyPepper)
 	if err == sql.ErrNoRows {
-		writeError(w, http.StatusNotFound, "not_found", "no such site")
+		h.fail(w, r, http.StatusNotFound, "not_found", "no such site")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not rotate write key")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not rotate write key")
 		return
 	}
 	if h.keyCache != nil {
 		h.keyCache.EvictSite(s.ID)
 	}
 	if !wantsJSON(r) && strings.Contains(r.Header.Get("Accept"), "text/html") {
-		h.renderKeyResultHTML(w, http.StatusOK, "Write key rotada", s, newKey)
+		h.renderKeyResultHTML(w, r, http.StatusOK, "Write key rotated", s, newKey)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
@@ -375,18 +329,18 @@ func (h *Handler) deleteSiteAuthorized(w http.ResponseWriter, r *http.Request) (
 	id := chi.URLParam(r, "id")
 	s, err := database.GetSite(h.db, id)
 	if err == sql.ErrNoRows || (err == nil && !canAccessSite(sess, s)) {
-		writeError(w, http.StatusNotFound, "not_found", "no such site")
+		h.fail(w, r, http.StatusNotFound, "not_found", "no such site")
 		return "", false
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not read site")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not read site")
 		return "", false
 	}
 	if err := database.DeleteSite(h.db, id); err == sql.ErrNoRows {
-		writeError(w, http.StatusNotFound, "not_found", "no such site")
+		h.fail(w, r, http.StatusNotFound, "not_found", "no such site")
 		return "", false
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not delete site")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not delete site")
 		return "", false
 	}
 	h.evictDeletedSite(id)
@@ -410,17 +364,17 @@ func (h *Handler) sitesDeleteForm(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) sitesDeleteByOwner(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r)
 	if sess == nil || !sess.IsAdmin {
-		writeError(w, http.StatusForbidden, "forbidden", "administration requires the admin group")
+		h.fail(w, r, http.StatusForbidden, "forbidden", "administration requires the admin group")
 		return
 	}
 	sub := chi.URLParam(r, "sub")
 	if sub == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "owner subject is required")
+		h.fail(w, r, http.StatusBadRequest, "bad_request", "owner subject is required")
 		return
 	}
 	ids, err := database.DeleteSitesByOwner(h.db, sub)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "could not delete owner sites")
+		h.fail(w, r, http.StatusInternalServerError, "internal", "could not delete owner sites")
 		return
 	}
 	for _, id := range ids {
