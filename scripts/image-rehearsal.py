@@ -2,6 +2,7 @@
 """Synthetic container runtime & SQLite compatibility rehearsal; never touches live data."""
 import argparse
 import contextlib
+import http.server
 import json
 from pathlib import Path
 import re
@@ -9,8 +10,10 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -22,6 +25,7 @@ CONTRACTS = {
     "data-action": "image-only",
 }
 SYNTHETIC_SECRET = "synthetic-only-" * 3
+ISSUER = "https://id.example.invalid/auth/v1"
 
 
 def command(*args):
@@ -80,7 +84,7 @@ def request(base, path, method="GET", data=None, headers=None):
 
 
 @contextlib.contextmanager
-def serve(image, data):
+def serve(image, data, oidc=None):
     assert data.parent.name.startswith("analyticsdrop-image-") and data.name == "data"
     assert image.startswith("sha256:") or image.startswith("ghcr.io/ulzuhan/analyticsdrop@sha256:")
     with socket.socket() as sock:
@@ -100,8 +104,19 @@ def serve(image, data):
         "-e", "ANALYTICSDROP_PUBLIC_HOST=stats.example.invalid",
         "-e", "ANALYTICSDROP_SESSION_SECRET=" + SYNTHETIC_SECRET,
         "-e", "ANALYTICSDROP_SITE_KEY_PEPPER=synthetic-pepper",
-        "-e", "ANALYTICSDROP_DEV_MODE=true",
     ]
+    if oidc:
+        args += [
+            "-e", "ANALYTICSDROP_OIDC_ISSUER=" + ISSUER,
+            "-e", "ANALYTICSDROP_OIDC_INTERNAL_BASE=" + oidc,
+            "-e", "ANALYTICSDROP_OIDC_CLIENT_ID=synthetic",
+            "-e", "ANALYTICSDROP_OIDC_CLIENT_SECRET=synthetic",
+            "-e", "ANALYTICSDROP_OIDC_REDIRECT_URI=https://stats.example.invalid/auth/callback",
+            "-e", "ANALYTICSDROP_ADMIN_GROUP=analyticsdrop-admins",
+        ]
+    else:
+        # Loopback-only dev identity belongs solely to this disposable fixture.
+        args += ["-e", "ANALYTICSDROP_DEV_MODE=true"]
     cid = command(*args, image)
     assert re.fullmatch(r"[a-f0-9]{64}", cid)
     base = "http://127.0.0.1:" + str(port)
@@ -124,6 +139,60 @@ def serve(image, data):
     finally:
         command("docker", "stop", "--time", "10", cid)
         command("docker", "rm", cid)
+
+
+def oidc_smoke(image, data):
+    """Discovery over the internal base, the login redirect with PKCE, and a closed dashboard.
+
+    The provider only answers discovery and JWKS: no code is ever exchanged, so nothing here
+    can sign anyone in.
+    """
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            internal = "http://127.0.0.1:" + str(self.server.server_port) + "/auth/v1"
+            if self.path == "/auth/v1/.well-known/openid-configuration":
+                body = {"issuer": ISSUER, "authorization_endpoint": internal + "/authorize",
+                        "token_endpoint": internal + "/token", "jwks_uri": internal + "/jwks",
+                        "userinfo_endpoint": internal + "/userinfo",
+                        "response_types_supported": ["code"], "subject_types_supported": ["public"],
+                        "id_token_signing_alg_values_supported": ["RS256"]}
+            elif self.path == "/auth/v1/jwks":
+                body = {"keys": []}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+    provider = http.server.HTTPServer(("127.0.0.1", 0), Provider)
+    thread = threading.Thread(target=provider.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with serve(image, data, "http://127.0.0.1:" + str(provider.server_port)) as base:
+            assert request(base, "/s/", headers={"Accept": "application/json"})[0] == 401
+            status, _, headers = request(base, "/s/", headers={"Accept": "text/html"})
+            assert status == 303 and headers["Location"] == "/auth/login"
+            status, _, headers = request(base, "/auth/login")
+            target = urllib.parse.urlsplit(headers["Location"])
+            query = urllib.parse.parse_qs(target.query)
+            # The browser is sent to the public issuer, never to the internal base.
+            assert status == 303 and (target.scheme, target.netloc, target.path) == ("https", "id.example.invalid", "/auth/v1/authorize")
+            assert query["code_challenge_method"] == ["S256"] and query["response_type"] == ["code"]
+            assert query["client_id"] == ["synthetic"]
+            assert query["redirect_uri"] == ["https://stats.example.invalid/auth/callback"]
+            assert len(query["state"]) == len(query["code_challenge"]) == 1 and query["state"][0] and query["code_challenge"][0]
+            # A callback without the state cookie it was issued with is refused.
+            assert request(base, "/auth/callback?code=synthetic&state=" + query["state"][0])[0] == 400
+    finally:
+        provider.shutdown()
+        provider.server_close()
+        thread.join(timeout=2)
 
 
 def exercise_runtime(base, data, domain, path):
@@ -211,6 +280,7 @@ def main():
             assert request(base, "/a/e", "POST", {"sid": csid, "key": new_key, "path": "/rotated"})[0] == 204
 
         assert wait_views(data / "analyticsdrop.db", csid, 2) >= 2
+        oidc_smoke(args.candidate, data)
         db = sqlite3.connect(data / "analyticsdrop.db")
         integrity(db)
         schema(db)
@@ -228,6 +298,7 @@ def main():
             with serve(args.baseline, data) as base:
                 dstatus, dbody, _ = request(base, f"/s/{csid}?from=7", headers={"Accept": "application/json"})
                 assert dstatus == 200 and json.loads(dbody)["stats"]["total"] >= 2
+            oidc_smoke(args.baseline, data)
 
         if args.report:
             args.report.write_text(json.dumps({
@@ -235,7 +306,8 @@ def main():
                 "arch": args.arch,
                 "bootstrap": bootstrap,
                 "candidate": {"runtime_id": c["Id"], "source": c["Config"]["Labels"]["org.opencontainers.image.revision"]},
-                "checks": ["uid 10001", "healthz + readyz", "privacy + beacon <1KB", "ingest + key rotation", "WAL backup integrity/schema"],
+                "checks": ["uid 10001", "healthz + readyz", "privacy + beacon <1KB", "ingest + key rotation", "OIDC discovery/login/PKCE",
+                           "WAL backup integrity/schema"],
             }, indent=2) + "\n")
     print(f"PASS: synthetic runtime and SQLite rehearsal passed on {args.arch} (bootstrap={bootstrap})")
 
