@@ -2,15 +2,18 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Ulzuhan/analyticsdrop/internal/database"
 )
+
+// ErrBufferFull indicates the in-memory aggregation buffer reached its global or per-site cell limit.
+var ErrBufferFull = errors.New("aggregation buffer capacity reached")
 
 // CellKey identifies an aggregate counter cell in day_stat.
 type CellKey struct {
@@ -25,35 +28,64 @@ type CellKey struct {
 // in periodic atomic batch transactions. This eliminates SQLite write-lock
 // contention and drastically cuts disk I/O under high traffic.
 type BatchFlusher struct {
-	db        *database.DB
-	mu        sync.Mutex
-	flushMu   sync.Mutex
-	cells     map[CellKey]int
-	maxItems  int
-	ticker    *time.Ticker
-	flushCh   chan struct{}
-	done      chan struct{}
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	closed    atomic.Bool
+	db              *database.DB
+	mu              sync.Mutex
+	flushMu         sync.Mutex
+	cells           map[CellKey]int
+	siteCellCounts  map[string]int
+	maxItems        int
+	maxBufferCells  int
+	maxCellsPerSite int
+	ticker          *time.Ticker
+	flushCh         chan struct{}
+	done            chan struct{}
+	wg              sync.WaitGroup
+	closeOnce       sync.Once
+	closed          atomic.Bool
 }
 
 // NewBatchFlusher starts an in-memory aggregation buffer that flushes every
 // flushInterval or when the number of distinct cells reaches maxItems.
 func NewBatchFlusher(ctx context.Context, db *database.DB, flushInterval time.Duration, maxItems int) *BatchFlusher {
+	return NewBatchFlusherWithLimits(ctx, db, flushInterval, maxItems, 0, 0)
+}
+
+// NewBatchFlusherWithCap starts an in-memory aggregation buffer with an explicit
+// hard upper bound (maxBufferCells) on distinct buffered cells to bound memory usage.
+func NewBatchFlusherWithCap(ctx context.Context, db *database.DB, flushInterval time.Duration, maxItems, maxBufferCells int) *BatchFlusher {
+	return NewBatchFlusherWithLimits(ctx, db, flushInterval, maxItems, maxBufferCells, 0)
+}
+
+// NewBatchFlusherWithLimits starts an in-memory aggregation buffer with both a
+// global cell cap (maxBufferCells) and an optional per-site cell cap (maxCellsPerSite)
+// to prevent one site from exhausting buffer capacity for other tenants.
+func NewBatchFlusherWithLimits(ctx context.Context, db *database.DB, flushInterval time.Duration, maxItems, maxBufferCells, maxCellsPerSite int) *BatchFlusher {
 	if flushInterval <= 0 {
 		flushInterval = time.Second
 	}
 	if maxItems <= 0 {
 		maxItems = 500
 	}
+	if maxBufferCells <= 0 {
+		maxBufferCells = max(maxItems*20, 10000)
+	} else if maxBufferCells < maxItems {
+		maxBufferCells = maxItems
+	}
+	if maxCellsPerSite < 0 {
+		maxCellsPerSite = 0
+	} else if maxCellsPerSite > maxBufferCells {
+		maxCellsPerSite = maxBufferCells
+	}
 	bf := &BatchFlusher{
-		db:       db,
-		cells:    make(map[CellKey]int),
-		maxItems: maxItems,
-		ticker:   time.NewTicker(flushInterval),
-		flushCh:  make(chan struct{}, 1),
-		done:     make(chan struct{}),
+		db:              db,
+		cells:           make(map[CellKey]int),
+		siteCellCounts:  make(map[string]int),
+		maxItems:        maxItems,
+		maxBufferCells:  maxBufferCells,
+		maxCellsPerSite: maxCellsPerSite,
+		ticker:          time.NewTicker(flushInterval),
+		flushCh:         make(chan struct{}, 1),
+		done:            make(chan struct{}),
 	}
 	bf.wg.Add(1)
 	go bf.run(ctx)
@@ -110,6 +142,17 @@ func (bf *BatchFlusher) Record(siteID, day, path, refHost, country string) error
 		}
 		return nil
 	}
+	if _, exists := bf.cells[key]; !exists {
+		if len(bf.cells) >= bf.maxBufferCells || (bf.maxCellsPerSite > 0 && bf.siteCellCounts[siteID] >= bf.maxCellsPerSite) {
+			bf.mu.Unlock()
+			select {
+			case bf.flushCh <- struct{}{}:
+			default:
+			}
+			return ErrBufferFull
+		}
+		bf.siteCellCounts[siteID]++
+	}
 	bf.cells[key]++
 	shouldFlush := len(bf.cells) >= bf.maxItems
 	bf.mu.Unlock()
@@ -136,6 +179,7 @@ func (bf *BatchFlusher) EvictSite(siteID string) {
 			delete(bf.cells, k)
 		}
 	}
+	delete(bf.siteCellCounts, siteID)
 }
 
 // Flush writes all accumulated aggregate cells to SQLite in a single transaction.
@@ -150,6 +194,7 @@ func (bf *BatchFlusher) Flush() {
 	}
 	toWrite := bf.cells
 	bf.cells = make(map[CellKey]int)
+	bf.siteCellCounts = make(map[string]int)
 	bf.mu.Unlock()
 
 	items := make([]database.AggregatedView, 0, len(toWrite))
@@ -167,53 +212,9 @@ func (bf *BatchFlusher) Flush() {
 	if err := database.RecordViewsBatch(bf.db, items); err != nil {
 		log.Printf("[FLUSHER] batch flush of %d aggregate cells failed: %v", len(items), err)
 
-		// Defense-in-depth: If RecordViewsBatch returns a foreign key error
-		// (e.g. due to a concurrent site deletion racing with the batch),
-		// do NOT discard the entire batch. Partition items by SiteID to isolate
-		// and commit surviving site views, discarding only items for deleted sites.
-		if database.IsForeignKeyError(err) {
-			bf.handleForeignKeyError(items)
-			return
-		}
-
 		// On transient failure (e.g. SQLITE_BUSY, disk I/O), merge back the
 		// unwritten counts into bf.cells so views are retried on the next tick.
 		bf.mergeBack(items)
-	}
-}
-
-// handleForeignKeyError isolates surviving sites from a batch that failed with a foreign key violation.
-func (bf *BatchFlusher) handleForeignKeyError(items []database.AggregatedView) {
-	bySite := make(map[string][]database.AggregatedView)
-	for _, it := range items {
-		bySite[it.SiteID] = append(bySite[it.SiteID], it)
-	}
-
-	if len(bySite) == 1 {
-		log.Printf("[FLUSHER] discarded %d cells for single deleted site in batch (foreign key violation)", len(items))
-		return
-	}
-
-	log.Printf("[FLUSHER] isolating foreign key error across %d distinct sites (%d total cells)", len(bySite), len(items))
-
-	siteIDs := make([]string, 0, len(bySite))
-	for sID := range bySite {
-		siteIDs = append(siteIDs, sID)
-	}
-	sort.Strings(siteIDs)
-
-	for _, siteID := range siteIDs {
-		siteItems := bySite[siteID]
-		if err := database.RecordViewsBatch(bf.db, siteItems); err != nil {
-			if database.IsForeignKeyError(err) {
-				log.Printf("[FLUSHER] discarded %d cells for deleted site %s (foreign key violation)", len(siteItems), siteID)
-			} else {
-				log.Printf("[FLUSHER] transient error writing %d cells for site %s during fallback: %v; merging back", len(siteItems), siteID, err)
-				bf.mergeBack(siteItems)
-			}
-		} else {
-			log.Printf("[FLUSHER] successfully recovered and flushed %d cells for surviving site %s", len(siteItems), siteID)
-		}
 	}
 }
 
@@ -221,6 +222,7 @@ func (bf *BatchFlusher) handleForeignKeyError(items []database.AggregatedView) {
 func (bf *BatchFlusher) mergeBack(items []database.AggregatedView) {
 	bf.mu.Lock()
 	defer bf.mu.Unlock()
+	dropped := 0
 	for _, item := range items {
 		k := CellKey{
 			SiteID:  item.SiteID,
@@ -229,7 +231,19 @@ func (bf *BatchFlusher) mergeBack(items []database.AggregatedView) {
 			RefHost: item.RefHost,
 			Country: item.Country,
 		}
-		bf.cells[k] += item.Views
+		if _, exists := bf.cells[k]; exists {
+			bf.cells[k] += item.Views
+			continue
+		}
+		if len(bf.cells) < bf.maxBufferCells && (bf.maxCellsPerSite == 0 || bf.siteCellCounts[item.SiteID] < bf.maxCellsPerSite) {
+			bf.cells[k] = item.Views
+			bf.siteCellCounts[item.SiteID]++
+		} else {
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		log.Printf("[FLUSHER] dropped %d overflow aggregate cells while merging back at buffer cap (%d global / %d per-site)", dropped, bf.maxBufferCells, bf.maxCellsPerSite)
 	}
 }
 

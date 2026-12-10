@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Ulzuhan/analyticsdrop/internal/auth"
+	"github.com/Ulzuhan/analyticsdrop/internal/config"
+	"github.com/Ulzuhan/analyticsdrop/internal/database"
 	"github.com/Ulzuhan/analyticsdrop/internal/handlers"
 	"github.com/Ulzuhan/analyticsdrop/internal/services"
 )
@@ -124,6 +127,9 @@ func TestNormalizePath(t *testing.T) {
 		{"/a?utm_source=x&id=7", true, "/a?id=7"},
 		{"/a?UTM_MEDIUM=email&q=hola", true, "/a?q=hola"},
 		{"/a?fbclid=abc", true, "/a"},
+		{"/blog/?p=2", true, "/blog?p=2"},
+		{"/blog///", false, "/blog"},
+		{"/a?utm_source=" + strings.Repeat("x", 600) + "&id=7", true, "/a?id=7"},
 		{"/a#frag", false, "/a"},
 		{"https://evil.example/full", false, "/"},
 		{"/" + strings.Repeat("x", 600), false, "/" + strings.Repeat("x", 499)},
@@ -168,5 +174,61 @@ func TestIngestEndToEndStripping(t *testing.T) {
 	}
 	if ref != "search.example.com" {
 		t.Fatalf("stored ref = %q, want host only", ref)
+	}
+}
+
+func TestIngestTransientDBErrorDoesNotPoisonNegativeCache(t *testing.T) {
+	cfg := config.Load()
+	cfg.DevMode = true
+	cfg.SiteKeyPepper = "test-pepper"
+	cfg.DBPath = filepath.Join(t.TempDir(), "transient.db")
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	site, key, err := database.CreateSite(db, "transient.example.com", "dev-user", cfg.SiteKeyPepper)
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	keyCache := services.NewKeyCache(100)
+	r := handlers.NewRouter(cfg, db, auth.NewAuthService(cfg, db), nil, keyCache)
+
+	// Simulate transient DB unavailability before key is cached.
+	db.Close()
+	rec := postView(t, r, site.ID, key, "/", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ingest on DB failure = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	if keyCache.IsNegative(database.KeyHash(cfg.SiteKeyPepper, key)) {
+		t.Fatalf("transient DB failure must NOT populate negative cache")
+	}
+}
+
+func TestPerSiteRateLimitOverride(t *testing.T) {
+	cfg := config.Load()
+	cfg.DevMode = true
+	cfg.RateLimitPerMin = 100
+	cfg.SiteKeyPepper = "test-pepper"
+	cfg.DBPath = filepath.Join(t.TempDir(), "ratelimit_override.db")
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	site, key, err := database.CreateSiteWithOwner(db, "customlimit.example.com", "sub-1", "user", cfg.SiteKeyPepper, 2)
+	if err != nil {
+		t.Fatalf("create site: %v", err)
+	}
+	keyCache := services.NewKeyCache(100)
+	r := handlers.NewRouter(cfg, db, auth.NewAuthService(cfg, db), nil, keyCache)
+
+	for i := 0; i < 2; i++ {
+		if rec := postView(t, r, site.ID, key, "/", "", true); rec.Code != http.StatusNoContent {
+			t.Fatalf("ingest %d = %d, want 204", i, rec.Code)
+		}
+	}
+	if rec := postView(t, r, site.ID, key, "/", "", true); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd ingest with per-site limit 2 = %d, want 429", rec.Code)
 	}
 }

@@ -30,9 +30,17 @@ type AuthService struct {
 	mu           sync.Mutex // protects lazy provider initialization
 	db           *database.DB
 	cfg          *config.Config
+	oidcClient   *http.Client
 	oauth2Config *oauth2.Config
 	verifier     *oidc.IDTokenVerifier
 	provider     *oidc.Provider
+}
+
+func (a *AuthService) oidcCtx(ctx context.Context) context.Context {
+	if a.oidcClient != nil {
+		return oidc.ClientContext(ctx, a.oidcClient)
+	}
+	return ctx
 }
 
 func NewAuthService(cfg *config.Config, db *database.DB) *AuthService {
@@ -41,12 +49,19 @@ func NewAuthService(cfg *config.Config, db *database.DB) *AuthService {
 		log.Println("[AUTH] OIDC not configured; admin needs DEV_MODE on loopback.")
 		return as
 	}
+	if cfg.OIDCInternalBase != "" {
+		if c, err := internalOIDCClient(cfg.OIDCIssuerURL, cfg.OIDCInternalBase); err != nil {
+			log.Printf("[WARN] Invalid OIDC internal base: %v", err)
+		} else {
+			as.oidcClient = c
+		}
+	}
 	if cfg.IsBootstrapAdmin() && !cfg.DevMode {
 		log.Println("[WARN] Bootstrap admin mode active: no admin group or users configured. Any authenticated user administers.")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	provider, err := descubrirProveedor(ctx, cfg.OIDCIssuerURL, cfg.OIDCInternalBase)
+	provider, err := discoverProvider(as.oidcCtx(ctx), cfg.OIDCIssuerURL, cfg.OIDCInternalBase)
 	if err != nil {
 		log.Printf("[AUTH] OIDC discovery at %s failed: %v (will retry on login)", cfg.OIDCIssuerURL, err)
 		return as
@@ -58,7 +73,7 @@ func NewAuthService(cfg *config.Config, db *database.DB) *AuthService {
 
 func (a *AuthService) useProvider(provider *oidc.Provider) {
 	endpoint := provider.Endpoint()
-	if mapped, err := endpointPublico(endpoint, a.cfg.OIDCIssuerURL); err == nil {
+	if mapped, err := publicEndpoint(endpoint, a.cfg.OIDCIssuerURL); err == nil {
 		endpoint = mapped
 	} else {
 		log.Printf("[AUTH] Could not map the authorization endpoint to the public origin: %v", err)
@@ -66,9 +81,10 @@ func (a *AuthService) useProvider(provider *oidc.Provider) {
 	a.provider = provider
 	a.verifier = provider.Verifier(&oidc.Config{
 		ClientID: a.cfg.OIDCClientID,
-		// Issuer checked by hand in HandleCallback against emisorValido:
+		// Issuer checked by hand in HandleCallback against validIssuer:
 		// with an internal base there are two legitimate issuers.
-		SkipIssuerCheck: a.cfg.OIDCInternalBase != "",
+		SkipIssuerCheck:      a.cfg.OIDCInternalBase != "",
+		SupportedSigningAlgs: []string{oidc.RS256, oidc.ES256},
 	})
 	a.oauth2Config = &oauth2.Config{
 		ClientID:     a.cfg.OIDCClientID,
@@ -82,37 +98,50 @@ func (a *AuthService) useProvider(provider *oidc.Provider) {
 	}
 }
 
-// GetAuthURL starts the code flow: CSRF state plus nonce in a short-lived
-// cookie, authorization URL for the browser.
+// GetAuthURL starts the code flow: CSRF state, nonce, and PKCE verifier
+// in a short-lived cookie, and authorization URL with S256 challenge.
 func (a *AuthService) GetAuthURL(w http.ResponseWriter) (string, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.oauth2Config == nil {
 		if err := a.reinitProvider(); err != nil {
+			a.mu.Unlock()
 			return "", fmt.Errorf("OIDC is not available: %w", err)
 		}
 	}
+	oauth2Cfg := a.oauth2Config
+	a.mu.Unlock()
+
 	state := randomKey(16)
 	nonce := randomKey(16)
+	pkceVerifier := oauth2.GenerateVerifier()
 	http.SetCookie(w, &http.Cookie{
 		Name:     StateCookieName,
-		Value:    state + ":" + nonce,
+		Value:    state + ":" + nonce + ":" + pkceVerifier,
 		Path:     "/",
 		MaxAge:   300,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Secure:   !a.cfg.DevMode,
 	})
-	return a.oauth2Config.AuthCodeURL(state, oidc.Nonce(nonce)), nil
+	return oauth2Cfg.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(pkceVerifier)), nil
 }
 
-// HandleCallback verifies state, nonce, issuer and signature, loads live
+// HandleCallback verifies state, nonce, PKCE, issuer and signature, loads live
 // groups from UserInfo (the authorization source, not the token snapshot)
 // and persists a server-side session bound to the access token lifetime.
 func (a *AuthService) HandleCallback(r *http.Request) (*Session, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.oauth2Config == nil {
+	if a.oauth2Config == nil || a.verifier == nil || a.provider == nil {
+		if err := a.reinitProvider(); err != nil {
+			a.mu.Unlock()
+			return nil, errors.New("OIDC is not configured")
+		}
+	}
+	oauth2Cfg := a.oauth2Config
+	verifier := a.verifier
+	provider := a.provider
+	a.mu.Unlock()
+	if oauth2Cfg == nil || verifier == nil || provider == nil {
 		return nil, errors.New("OIDC is not configured")
 	}
 	stateCookie, err := r.Cookie(StateCookieName)
@@ -120,7 +149,7 @@ func (a *AuthService) HandleCallback(r *http.Request) (*Session, error) {
 		return nil, errors.New("missing OIDC state cookie")
 	}
 	parts := strings.Split(stateCookie.Value, ":")
-	if len(parts) != 2 {
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		return nil, errors.New("invalid state cookie format")
 	}
 	if q := r.URL.Query().Get("state"); q == "" || q != parts[0] {
@@ -133,7 +162,8 @@ func (a *AuthService) HandleCallback(r *http.Request) (*Session, error) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	oauth2Token, err := a.oauth2Config.Exchange(ctx, code)
+	ctx = a.oidcCtx(ctx)
+	oauth2Token, err := oauth2Cfg.Exchange(ctx, code, oauth2.VerifierOption(parts[2]))
 	if err != nil {
 		return nil, fmt.Errorf("failed to exchange token: %w", err)
 	}
@@ -141,11 +171,11 @@ func (a *AuthService) HandleCallback(r *http.Request) (*Session, error) {
 	if !ok {
 		return nil, errors.New("missing id_token in token response")
 	}
-	idToken, err := a.verifier.Verify(ctx, rawIDToken)
+	idToken, err := verifier.Verify(ctx, rawIDToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify ID token: %w", err)
 	}
-	if !emisorValido(idToken.Issuer, a.cfg.OIDCIssuerURL, a.cfg.OIDCInternalBase) {
+	if !validIssuer(idToken.Issuer, a.cfg.OIDCIssuerURL, a.cfg.OIDCInternalBase) {
 		return nil, fmt.Errorf("ID token issued by an unexpected provider: %q", idToken.Issuer)
 	}
 	if idToken.Nonce != parts[1] {
@@ -177,7 +207,7 @@ func (a *AuthService) HandleCallback(r *http.Request) (*Session, error) {
 		Groups:    claims.Groups,
 		CreatedAt: time.Now().Unix(),
 	}
-	if err := a.authorizeWithProvider(ctx, a.provider, oauth2Token, session); err != nil {
+	if err := a.authorizeWithProvider(ctx, provider, oauth2Token, session); err != nil {
 		return nil, err
 	}
 	session.IsAdmin = a.cfg.IsAdmin(session.Username, session.Groups) || a.cfg.IsBootstrapAdmin()
@@ -188,9 +218,11 @@ func (a *AuthService) HandleCallback(r *http.Request) (*Session, error) {
 }
 
 // SetSessionCookie seals the session into an HttpOnly cookie. The cookie
-// carries identity; the access token it is bound to stays server-side.
+// carries identity; groups, admin status, and the access token stay server-side.
 func (a *AuthService) SetSessionCookie(w http.ResponseWriter, session *Session) error {
 	issued := *session
+	issued.Groups = nil
+	issued.IsAdmin = false
 	if issued.CreatedAt == 0 {
 		issued.CreatedAt = time.Now().Unix()
 	}
@@ -212,6 +244,19 @@ func (a *AuthService) SetSessionCookie(w http.ResponseWriter, session *Session) 
 		Secure:   !a.cfg.DevMode,
 	})
 	return nil
+}
+
+// ClearStateCookie expires the short-lived OIDC state/nonce/PKCE cookie.
+func (a *AuthService) ClearStateCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     StateCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   !a.cfg.DevMode,
+	})
 }
 
 func (a *AuthService) ClearSessionCookie(w http.ResponseWriter) {
@@ -272,7 +317,7 @@ func (a *AuthService) reinitProvider() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	provider, err := descubrirProveedor(ctx, a.cfg.OIDCIssuerURL, a.cfg.OIDCInternalBase)
+	provider, err := discoverProvider(a.oidcCtx(ctx), a.cfg.OIDCIssuerURL, a.cfg.OIDCInternalBase)
 	if err != nil {
 		return err
 	}

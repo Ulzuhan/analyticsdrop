@@ -18,3 +18,11 @@ data/
 # Salidas de compilación y cobertura
 /analyticsdrop
 *.out
+
+# Python bytecode from the release-script tests
+__pycache__/
+*.py[cod]
+
+# Local agent notes, never published
+.agents/
+/ORIGINAL_REQUEST.md

@@ -1,0 +1,142 @@
+name: Build and verify the scanned OCI artifact
+description: Native-arch OCI, return rehearsal against the previous release (or bootstrap) over SQLite, Trivy scan and byte verification; never publishes
+inputs:
+  arch:
+    description: Target CPU architecture (amd64 or arm64)
+    required: false
+    default: amd64
+  labels:
+    description: Additional metadata labels
+    required: false
+    default: ''
+outputs:
+  digest:
+    description: Exact tested and scanned single-arch OCI index
+    value: ${{ steps.build.outputs.digest }}
+  layout:
+    description: OCI layout
+    value: ${{ runner.temp }}/analyticsdrop.oci
+  source:
+    description: Exact checked out source
+    value: ${{ steps.source.outputs.sha }}
+  rollback:
+    description: Previous release image (or 'none' on bootstrap), resolved and verified once for this build
+    value: ${{ steps.rollback.outputs.image }}
+runs:
+  using: composite
+  steps:
+    - id: source
+      shell: bash
+      run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    - id: rollback
+      name: Resolve and verify the previous signed release (or bootstrap)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        python3 scripts/rollback-baseline.py verify --json > "$RUNNER_TEMP/analyticsdrop-rollback.json"
+        python3 - "$RUNNER_TEMP/analyticsdrop-rollback.json" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1]))
+        print(f"image={data['image']}\nversion={data['version']}\nsource={data['source']}\nbootstrap={'true' if data.get('bootstrap') else 'false'}")
+        PY
+        echo "ANALYTICSDROP_ROLLBACK_IMAGE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["image"])' "$RUNNER_TEMP/analyticsdrop-rollback.json")" >> "$GITHUB_ENV"
+    - id: version
+      name: Release version from VERSION
+      shell: bash
+      run: |
+        version=$(cat VERSION)
+        [[ "$version" =~ ^0\.[0-9]+\.[0-9]+$ ]]
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        platforms: linux/${{ inputs.arch }}
+        outputs: type=oci,dest=${{ runner.temp }}/analyticsdrop.oci,tar=false
+        tags: analyticsdrop:release-candidate
+        labels: |
+          ${{ inputs.labels }}
+          org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+          io.kaicorp.analyticsdrop.store-contract=analyticsdrop-sqlite-v1
+          io.kaicorp.analyticsdrop.data-action=image-only
+          io.kaicorp.analyticsdrop.auth-contract=oidc-subject-v2
+          io.kaicorp.analyticsdrop.readiness-contract=sqlite-ro-v1
+          org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          io.kaicorp.analyticsdrop.rollback-image=${{ steps.rollback.outputs.image }}
+        provenance: mode=max
+        sbom: true
+        cache-from: type=gha,scope=${{ inputs.arch }}
+        cache-to: type=gha,mode=max,scope=${{ inputs.arch }}
+        no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
+    - name: Trivy before any registry write, blocking HIGH/CRITICAL
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        input: ${{ runner.temp }}/analyticsdrop.oci
+        version: v0.75.0
+        scanners: vuln
+        format: table
+        exit-code: '1'
+        severity: HIGH,CRITICAL
+        ignore-unfixed: true
+      env:
+        TRIVY_TIMEOUT: 20m
+    - name: Install isolated rehearsal and OCI inspection tools
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install --no-install-recommends -y skopeo sqlite3 python3-cryptography
+    - id: runtime
+      name: Verify every OCI byte and load the exact config ID
+      shell: bash
+      run: |
+        image_id=$(python3 scripts/oci-release.py load --arch ${{ inputs.arch }} --layout "$RUNNER_TEMP/analyticsdrop.oci" --digest '${{ steps.build.outputs.digest }}' --source '${{ steps.source.outputs.sha }}')
+        echo "ANALYTICSDROP_TEST_IMAGE=$image_id" >> "$GITHUB_ENV"
+    - name: CD lane from release/deploy.json against the previous release
+      shell: bash
+      run: |
+        contracts() {
+          docker image inspect --format '{{index .Config.Labels "io.kaicorp.analyticsdrop.store-contract"}},{{index .Config.Labels "io.kaicorp.analyticsdrop.data-action"}},{{index .Config.Labels "io.kaicorp.analyticsdrop.auth-contract"}},{{index .Config.Labels "io.kaicorp.analyticsdrop.readiness-contract"}}' "$1"
+        }
+        if [ '${{ steps.rollback.outputs.bootstrap }}' = 'true' ]; then
+          python3 scripts/rollback-baseline.py policy \
+            --baseline-contract none \
+            --candidate-contract "$(contracts "$ANALYTICSDROP_TEST_IMAGE")" \
+            --baseline-source ""
+        else
+          docker pull --quiet "$ANALYTICSDROP_ROLLBACK_IMAGE" >/dev/null
+          python3 scripts/rollback-baseline.py policy \
+            --baseline-contract "$(contracts "$ANALYTICSDROP_ROLLBACK_IMAGE")" \
+            --candidate-contract "$(contracts "$ANALYTICSDROP_TEST_IMAGE")" \
+            --baseline-source '${{ steps.rollback.outputs.source }}'
+        fi
+    - name: Synthetic runtime, SQLite integrity & backup rehearsal
+      shell: bash
+      run: |
+        sudo python3 scripts/image-rehearsal.py --arch ${{ inputs.arch }} \
+          --candidate "$ANALYTICSDROP_TEST_IMAGE" --baseline "$ANALYTICSDROP_ROLLBACK_IMAGE" \
+          --baseline-version '${{ steps.rollback.outputs.version }}' \
+          --baseline-source '${{ steps.rollback.outputs.source }}' \
+          --report "$RUNNER_TEMP/analyticsdrop-image-report.json"
+    - name: Default runtime identity is uid 10001
+      shell: bash
+      run: docker run --rm --entrypoint sh "$ANALYTICSDROP_TEST_IMAGE" -c 'test "$(id -u)" = 10001'
+    - name: Archive exact layout for byte-preserving transfer
+      shell: bash
+      run: |
+        python3 scripts/oci-release.py verify --arch ${{ inputs.arch }} --layout "$RUNNER_TEMP/analyticsdrop.oci" --digest '${{ steps.build.outputs.digest }}' --source '${{ steps.source.outputs.sha }}'
+        tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/analyticsdrop-oci-${{ inputs.arch }}.tar" analyticsdrop.oci
+        printf '%s\n' '${{ steps.source.outputs.sha }}' > "$RUNNER_TEMP/analyticsdrop-oci-source.txt"
+        printf '%s\n' '${{ steps.build.outputs.digest }}' > "$RUNNER_TEMP/analyticsdrop-oci-digest.txt"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: analyticsdrop-oci-${{ inputs.arch }}-${{ github.run_id }}
+        path: |
+          ${{ runner.temp }}/analyticsdrop-oci-${{ inputs.arch }}.tar
+          ${{ runner.temp }}/analyticsdrop-oci-source.txt
+          ${{ runner.temp }}/analyticsdrop-oci-digest.txt
+          ${{ runner.temp }}/analyticsdrop-image-report.json
+        compression-level: 0
+        retention-days: 1
+        if-no-files-found: error
