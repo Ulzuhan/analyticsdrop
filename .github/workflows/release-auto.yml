@@ -1,0 +1,156 @@
+name: Release automática
+
+# A weekly patch release of what Renovate merged by itself (kaicorplabs-infra historia/47, AU-4).
+#
+#   Monday 14:17 UTC    prepare: if everything merged since the last tag is a Renovate automerge
+#   (or a manual run)   or only touches files outside the image (renovate.json, this release),
+#                       and CI on main is green, the kaicorp-release App opens "Preparar vX.Y.Z"
+#                       (version and CHANGELOG only) with auto-merge. A manual run is a dry run
+#                       unless told otherwise: it decides and tries the App token, nothing else.
+#   CI green on main    tag: when that commit is the merged release pull request, the App pushes
+#                       the tag, and the tag push publishes it like any release (release.yml).
+#
+# The rules are in scripts/release-auto.py. The App's key lives in the "release" environment,
+# which only main can use, and the App cannot write to main either: the ruleset makes it go
+# through a pull request with the required CI, like everyone else. Untrusted text (pull request
+# titles, commit messages) never reaches a shell: it goes through env and the API.
+
+on:
+  schedule:
+    - cron: "17 14 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only decide and try the App token; open nothing
+        type: boolean
+        default: true
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  prepare:
+    name: Prepare the release
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    concurrency:
+      group: release-auto
+      cancel-in-progress: false
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.KAICORP_RELEASE_CLIENT_ID }}
+          private-key: ${{ secrets.KAICORP_RELEASE_PRIVATE_KEY }}
+          permission-contents: ${{ env.DRY_RUN == 'true' && 'read' || 'write' }}
+          permission-pull-requests: ${{ env.DRY_RUN == 'true' && 'read' || 'write' }}
+
+      - name: The token reaches this repository only
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          repos=$(gh api installation/repositories --jq '[.repositories[].full_name] | join(", ")')
+          echo "Token de ${SLUG}[bot] para: $repos" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$repos" != "$GITHUB_REPOSITORY" ]; then
+            echo "El token llega a más que $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(--out "$RUNNER_TEMP/decision.json")
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          python3 scripts/release-auto.py decide "${args[@]}"
+
+      - name: Open the release pull request
+        if: steps.decide.outputs.result == 'release' && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-auto.py prepare --decision "$RUNNER_TEMP/decision.json"
+          python3 scripts/release-auto.py open-pr --decision "$RUNNER_TEMP/decision.json"
+
+  tag:
+    name: Tag the release
+    # A first filter, so that only release commits reach the environment; check-tag decides.
+    if: >-
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && startsWith(github.event.workflow_run.head_commit.message, 'Preparar v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    concurrency:
+      group: release-auto
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the release commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: python3 scripts/release-auto.py check-tag "$COMMIT"
+
+      - name: App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.KAICORP_RELEASE_CLIENT_ID }}
+          private-key: ${{ secrets.KAICORP_RELEASE_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Push the tag
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          id=$(gh api "users/${SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "AnalyticsDrop v$VERSION: actualizaciones de Renovate" "$COMMIT"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "refs/tags/v$VERSION"
+          echo "Tag v$VERSION en \`${COMMIT:0:7}\`, de ${SLUG}[bot]" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete the release branch
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/release/v$VERSION" \
+            || echo "La rama release/v$VERSION ya no estaba"
