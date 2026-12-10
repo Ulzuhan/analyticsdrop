@@ -13,6 +13,7 @@ type KeyCache struct {
 	mu            sync.RWMutex
 	maxEntries    int
 	entries       map[string]string
+	limits        map[string]int
 	order         []string
 	maxNegEntries int
 	negEntries    map[string]time.Time
@@ -41,6 +42,7 @@ func NewKeyCacheWithTTL(maxEntries, maxNegEntries int, negTTL time.Duration) *Ke
 	return &KeyCache{
 		maxEntries:    maxEntries,
 		entries:       make(map[string]string),
+		limits:        make(map[string]int),
 		order:         make([]string, 0, maxEntries),
 		maxNegEntries: maxNegEntries,
 		negEntries:    make(map[string]time.Time),
@@ -54,23 +56,30 @@ func NewKeyCacheWithTTL(maxEntries, maxNegEntries int, negTTL time.Duration) *Ke
 //   - ("", true):     Negative hit (known invalid key within TTL).
 //   - ("", false):    Cache miss (key is neither positively nor negatively cached).
 func (kc *KeyCache) Get(hash string) (string, bool) {
+	id, _, ok := kc.GetWithLimit(hash)
+	return id, ok
+}
+
+// GetWithLimit retrieves the site ID and optional per-site rate limit override
+// for a key hash if present in cache.
+func (kc *KeyCache) GetWithLimit(hash string) (string, int, bool) {
 	kc.mu.RLock()
 	defer kc.mu.RUnlock()
 
 	// 1. Positive hit
 	if id, ok := kc.entries[hash]; ok {
-		return id, true
+		return id, kc.limits[id], true
 	}
 
 	// 2. Negative hit (if unexpired)
 	if exp, ok := kc.negEntries[hash]; ok {
 		if time.Now().Before(exp) {
-			return "", true
+			return "", 0, true
 		}
 	}
 
 	// 3. Cache miss
-	return "", false
+	return "", 0, false
 }
 
 // IsNegative returns true if the hash is cached as a negative hit and unexpired.
@@ -86,6 +95,12 @@ func (kc *KeyCache) IsNegative(hash string) bool {
 // Set stores a positive key hash to site ID mapping in the cache.
 // If siteID is empty, it delegates to SetNegative.
 func (kc *KeyCache) Set(hash, siteID string) {
+	kc.SetWithLimit(hash, siteID, 0)
+}
+
+// SetWithLimit stores a positive key hash -> site ID mapping along with the
+// site's optional per-minute rate limit override.
+func (kc *KeyCache) SetWithLimit(hash, siteID string, rateLimitPerMin int) {
 	if siteID == "" {
 		kc.SetNegative(hash)
 		return
@@ -96,6 +111,11 @@ func (kc *KeyCache) Set(hash, siteID string) {
 
 	// Clean any negative entry for this key
 	delete(kc.negEntries, hash)
+	if rateLimitPerMin > 0 {
+		kc.limits[siteID] = rateLimitPerMin
+	} else {
+		delete(kc.limits, siteID)
+	}
 
 	// If key already exists, update in-place without triggering eviction
 	if _, exists := kc.entries[hash]; exists {
@@ -183,7 +203,7 @@ func (kc *KeyCache) SetNotFound(hash string) {
 	kc.SetNegative(hash)
 }
 
-// EvictSite removes all cache entries associated with a site ID (e.g. on deletion).
+// EvictSite removes all cache entries associated with a site ID (e.g. on deletion or key rotation).
 func (kc *KeyCache) EvictSite(siteID string) {
 	kc.mu.Lock()
 	defer kc.mu.Unlock()
@@ -192,6 +212,7 @@ func (kc *KeyCache) EvictSite(siteID string) {
 			delete(kc.entries, k)
 		}
 	}
+	delete(kc.limits, siteID)
 	kc.compactOrderLocked()
 }
 

@@ -20,69 +20,94 @@ import (
 
 func TestExtractCountry(t *testing.T) {
 	tests := []struct {
-		name    string
-		headers map[string]string
-		want    string
+		name          string
+		trustedHeader string
+		headers       map[string]string
+		want          string
 	}{
 		{
-			name:    "no headers",
-			headers: map[string]string{},
-			want:    "",
+			name:          "disabled when trusted header is empty",
+			trustedHeader: "",
+			headers:       map[string]string{"CF-IPCountry": "ES", "X-Country": "FR"},
+			want:          "",
 		},
 		{
-			name:    "cf-ipcountry lowercase",
-			headers: map[string]string{"CF-IPCountry": "es"},
-			want:    "ES",
+			name:          "no headers",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{},
+			want:          "",
 		},
 		{
-			name:    "x-country",
-			headers: map[string]string{"X-Country": "FR"},
-			want:    "FR",
+			name:          "cf-ipcountry lowercase",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": "es"},
+			want:          "ES",
 		},
 		{
-			name:    "x-geo-country fallback",
-			headers: map[string]string{"X-Geo-Country": "DE"},
-			want:    "DE",
+			name:          "x-country",
+			trustedHeader: "X-Country",
+			headers:       map[string]string{"X-Country": "FR"},
+			want:          "FR",
 		},
 		{
-			name:    "cf-ipcountry precedence over x-country",
-			headers: map[string]string{"CF-IPCountry": "IT", "X-Country": "US"},
-			want:    "IT",
+			name:          "ignores untrusted header when another is configured",
+			trustedHeader: "X-Country",
+			headers:       map[string]string{"CF-IPCountry": "IT"},
+			want:          "",
 		},
 		{
-			name:    "unknown xx ignored",
-			headers: map[string]string{"CF-IPCountry": "XX", "X-Country": "US"},
-			want:    "US",
+			name:          "unknown xx ignored",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": "XX"},
+			want:          "",
 		},
 		{
-			name:    "tor t1 ignored",
-			headers: map[string]string{"CF-IPCountry": "T1"},
-			want:    "",
+			name:          "tor t1 ignored",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": "T1"},
+			want:          "",
 		},
 		{
-			name:    "cloudfront-viewer-country",
-			headers: map[string]string{"CloudFront-Viewer-Country": "jp"},
-			want:    "JP",
+			name:          "unassigned zz qq aa ignored",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": "ZZ"},
+			want:          "",
 		},
 		{
-			name:    "x-vercel-ip-country",
-			headers: map[string]string{"X-Vercel-IP-Country": "GB"},
-			want:    "GB",
+			name:          "unassigned qq ignored",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": "QQ"},
+			want:          "",
 		},
 		{
-			name:    "invalid non-alpha",
-			headers: map[string]string{"CF-IPCountry": "12"},
-			want:    "",
+			name:          "cloudfront-viewer-country",
+			trustedHeader: "CloudFront-Viewer-Country",
+			headers:       map[string]string{"CloudFront-Viewer-Country": "jp"},
+			want:          "JP",
 		},
 		{
-			name:    "invalid length 3",
-			headers: map[string]string{"CF-IPCountry": "ESP"},
-			want:    "",
+			name:          "x-vercel-ip-country",
+			trustedHeader: "X-Vercel-IP-Country",
+			headers:       map[string]string{"X-Vercel-IP-Country": "GB"},
+			want:          "GB",
 		},
 		{
-			name:    "whitespace trimmed",
-			headers: map[string]string{"CF-IPCountry": " pt "},
-			want:    "PT",
+			name:          "invalid non-alpha",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": "12"},
+			want:          "",
+		},
+		{
+			name:          "invalid length 3",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": "ESP"},
+			want:          "",
+		},
+		{
+			name:          "whitespace trimmed",
+			trustedHeader: "CF-IPCountry",
+			headers:       map[string]string{"CF-IPCountry": " pt "},
+			want:          "PT",
 		},
 	}
 
@@ -92,7 +117,7 @@ func TestExtractCountry(t *testing.T) {
 			for k, v := range tt.headers {
 				req.Header.Set(k, v)
 			}
-			got := services.ExtractCountry(req)
+			got := services.ExtractCountry(req, tt.trustedHeader)
 			if got != tt.want {
 				t.Errorf("ExtractCountry() = %q, want %q", got, tt.want)
 			}
@@ -198,6 +223,7 @@ func TestIngestWithFlusherAndKeyCache(t *testing.T) {
 	cfg := config.Load()
 	cfg.DevMode = true
 	cfg.SiteKeyPepper = "test-pepper"
+	cfg.CountryHeader = "CF-IPCountry"
 	cfg.DBPath = filepath.Join(t.TempDir(), "test.db")
 	db, err := database.Open(cfg.DBPath)
 	if err != nil {
@@ -563,6 +589,7 @@ func TestSitesDeleteEvictsFlusher(t *testing.T) {
 	cfg := config.Load()
 	cfg.DevMode = true
 	cfg.SiteKeyPepper = "test-pepper"
+	cfg.CountryHeader = "CF-IPCountry"
 	cfg.DBPath = filepath.Join(t.TempDir(), "test.db")
 	db, err := database.Open(cfg.DBPath)
 	if err != nil {
@@ -621,4 +648,134 @@ func TestIsForeignKeyError(t *testing.T) {
 	if !database.IsForeignKeyError(fmt.Errorf("wrapped error: %w", errors.New("foreign key constraint failed"))) {
 		t.Errorf("IsForeignKeyError(wrapped lowercase) = false, want true")
 	}
+}
+
+func TestBatchFlusherHardMemoryCap(t *testing.T) {
+	cfg := config.Load()
+	cfg.DevMode = true
+	cfg.SiteKeyPepper = "test-pepper"
+	cfg.DBPath = filepath.Join(t.TempDir(), "cap_test.db")
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Hard cap of 2 distinct cells, long interval.
+	flusher := services.NewBatchFlusherWithCap(ctx, db, time.Hour, 2, 2)
+	keyCache := services.NewKeyCache(100)
+	r := handlers.NewRouter(cfg, db, auth.NewAuthService(cfg, db), flusher, keyCache)
+
+	siteID, key := createSite(t, r, "cap.example.com")
+	// Warm the key cache before stalling SQLite writes.
+	keyCache.Set(database.KeyHash(cfg.SiteKeyPepper, key), siteID)
+
+	// Hold SQLite's write lock and park one Flush() on it so bf.flushMu stays held
+	// while we deterministically fill the in-memory buffer to its hard cap.
+	tx, err := db.BeginImmediate()
+	if err != nil {
+		t.Fatalf("begin immediate: %v", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+		flusher.Close()
+	}()
+
+	if err := flusher.Record(siteID, "2026-09-14", "/inflight", "", ""); err != nil {
+		t.Fatalf("record /inflight: %v", err)
+	}
+	flushDone := make(chan struct{})
+	go func() {
+		flusher.Flush()
+		close(flushDone)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	if err := flusher.Record(siteID, "2026-09-14", "/a", "", ""); err != nil {
+		t.Fatalf("record /a: %v", err)
+	}
+	if err := flusher.Record(siteID, "2026-09-14", "/b", "", ""); err != nil {
+		t.Fatalf("record /b: %v", err)
+	}
+	// Existing cell still increments even at cap.
+	if err := flusher.Record(siteID, "2026-09-14", "/a", "", ""); err != nil {
+		t.Fatalf("increment existing /a at cap: %v", err)
+	}
+	// New distinct cell hits hard cap.
+	if err := flusher.Record(siteID, "2026-09-14", "/c", "", ""); !errors.Is(err, services.ErrBufferFull) {
+		t.Fatalf("record new /c at cap = %v, want ErrBufferFull", err)
+	}
+
+	// HTTP ingest returns 503 when buffer is full.
+	rec := postView(t, r, siteID, key, "/overflow", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ingest at hard buffer cap = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+
+	_ = tx.Rollback()
+	<-flushDone
+}
+
+func TestBatchFlusherPerSiteCellCap(t *testing.T) {
+	cfg := config.Load()
+	cfg.DevMode = true
+	cfg.SiteKeyPepper = "test-pepper"
+	cfg.DBPath = filepath.Join(t.TempDir(), "persite_cap.db")
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Global cap 100, per-site cap 2.
+	flusher := services.NewBatchFlusherWithLimits(ctx, db, time.Hour, 100, 100, 2)
+	keyCache := services.NewKeyCache(100)
+	r := handlers.NewRouter(cfg, db, auth.NewAuthService(cfg, db), flusher, keyCache)
+
+	siteA, keyA := createSite(t, r, "tenant-a.example.com")
+	siteB, keyB := createSite(t, r, "tenant-b.example.com")
+	keyCache.Set(database.KeyHash(cfg.SiteKeyPepper, keyA), siteA)
+	keyCache.Set(database.KeyHash(cfg.SiteKeyPepper, keyB), siteB)
+
+	tx, err := db.BeginImmediate()
+	if err != nil {
+		t.Fatalf("begin immediate: %v", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+		flusher.Close()
+	}()
+
+	_ = flusher.Record(siteB, "2026-09-14", "/warmup", "", "")
+	flushDone := make(chan struct{})
+	go func() {
+		flusher.Flush()
+		close(flushDone)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Site A hits its per-site cap of 2 distinct cells.
+	if err := flusher.Record(siteA, "2026-09-14", "/a1", "", ""); err != nil {
+		t.Fatalf("siteA /a1: %v", err)
+	}
+	if err := flusher.Record(siteA, "2026-09-14", "/a2", "", ""); err != nil {
+		t.Fatalf("siteA /a2: %v", err)
+	}
+	if rec := postView(t, r, siteA, keyA, "/a3", "", true); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("siteA over per-site cap = %d, want 503", rec.Code)
+	}
+
+	// Site B MUST still be able to record views without being blocked by Site A.
+	if rec := postView(t, r, siteB, keyB, "/b1", "", true); rec.Code != http.StatusNoContent {
+		t.Fatalf("siteB should not be affected by siteA cap: got %d", rec.Code)
+	}
+
+	_ = tx.Rollback()
+	<-flushDone
 }

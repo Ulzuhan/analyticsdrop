@@ -13,18 +13,14 @@ es un bug y un [report de seguridad](SECURITY.md).
 
 ## Estado
 
-**v0.2.0 Milestone 1:** ingest real (`POST /a/e` → +1 en celda agregada,
-`204`, sin cookies), beacon `<1KB` en `/b.js`, dashboard (`/s/`,
-detalle con top páginas/orígenes/países + serie diaria), sites con
-write keys (hash SHA-256 con pepper, mostrada una sola vez), rate
-limit por key (120/min), retención horaria que borra celdas vencidas.
+**v0.4.0 — Dual-mode + GoTrue + CI/CD v2:**
+- **Modo dual (`ANALYTICSDROP_ACCESS_MODE`):** `admin` por defecto (herramienta interna) o `multi` (multi-tenant aislado por `sub` OIDC con cuota por usuario, rotación de `write_key` sin perder histórico y borrado por `owner_sub`).
+- **Compatible con GoTrue (`ES256`, PKCE `S256`, grupos en JWT `access_token`, transporte interno `OIDCInternalBase`)** además de Authentik/Keycloak.
+- **Aislamiento y resiliencia:** techo de búfer global y por sitio (`BatchFlusher`), `KeyCache` que no envenena caché negativa ante fallos transitorios de BD, `/readyz` SQLite read-only y `/privacy/` público.
+- **Beacon `<1KB` (943 bytes):** `fetch` (`credentials:'omit'`, `keepalive:true`) + fallback `sendBeacon` (`text/plain`) y soporte SPA opt-in (`data-spa="true"`).
+- **CI/CD v2 multi-arch (`amd64` + `arm64`):** runners nativos, `govulncheck`, Trivy bloqueante antes de GHCR, ensayo en contenedor `uid 10001` y publicación firmada con atestación.
 
-**v0.3.0 Milestone 2:** OIDC con grupos en vivo + back-channel logout en
-el dashboard (mismo patrón que LinkUp y StatusDrop). Resolución de país
-en vuelo mediante cabeceras perimetrales confiables (`CF-IPCountry`, `X-Country`,
-`CloudFront-Viewer-Country`, `X-Vercel-IP-Country`), motor de ingesta
-asíncrono con agregación en memoria (`BatchFlusher`) y caché anti-DoS (`KeyCache`).
-El ingest nunca toca sesiones y respeta la invariante de privacidad estricta.
+*(Nota: el rate limit `ANALYTICSDROP_RATE_LIMIT_PER_MIN` se aplica por write key —pública en el snippet HTML— o por sitio, nunca por visitante.)*
 
 ## Quick start
 

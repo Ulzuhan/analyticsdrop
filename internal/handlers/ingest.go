@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -40,47 +42,57 @@ func (h *Handler) ingest(w http.ResponseWriter, r *http.Request) {
 	}
 	keyHash := database.KeyHash(h.cfg.SiteKeyPepper, key)
 	var siteID string
+	var siteRateLimit int
 	if h.keyCache != nil {
-		if h.keyCache.IsNegative(keyHash) {
-			writeError(w, http.StatusUnauthorized, "invalid_site_key", "unknown site or key")
-			return
-		}
-		if cachedID, ok := h.keyCache.Get(keyHash); ok {
+		if cachedID, cachedLimit, ok := h.keyCache.GetWithLimit(keyHash); ok {
 			if cachedID == "" {
 				writeError(w, http.StatusUnauthorized, "invalid_site_key", "unknown site or key")
 				return
 			}
 			siteID = cachedID
+			siteRateLimit = cachedLimit
 		}
 	}
 	if siteID == "" {
 		site, err := database.GetSiteByKeyHash(h.db, keyHash)
 		if err != nil {
-			if h.keyCache != nil {
-				h.keyCache.SetNegative(keyHash)
+			if errors.Is(err, sql.ErrNoRows) {
+				if h.keyCache != nil {
+					h.keyCache.SetNegative(keyHash)
+				}
+				writeError(w, http.StatusUnauthorized, "invalid_site_key", "unknown site or key")
+				return
 			}
-			writeError(w, http.StatusUnauthorized, "invalid_site_key", "unknown site or key")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "site lookup temporarily unavailable")
 			return
 		}
 		siteID = site.ID
+		siteRateLimit = site.RateLimitPerMin
 		if h.keyCache != nil {
-			h.keyCache.Set(keyHash, siteID)
+			h.keyCache.SetWithLimit(keyHash, siteID, siteRateLimit)
 		}
 	}
 	if subtle.ConstantTimeCompare([]byte(siteID), []byte(in.Sid)) != 1 {
 		writeError(w, http.StatusUnauthorized, "invalid_site_key", "unknown site or key")
 		return
 	}
-	if !h.lim.Allow(siteID) {
+	if !h.lim.AllowWithLimit(siteID, siteRateLimit) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "site budget exhausted, retry in a minute")
 		return
 	}
 	path := services.NormalizePath(in.Path, h.cfg.AllowQuerystring)
 	refHost := services.RefHost(in.Ref)
-	country := services.ExtractCountry(r)
+	country := services.ExtractCountry(r, h.cfg.CountryHeader)
 	day := time.Now().UTC().Format("2006-01-02")
 	if h.flusher != nil {
-		h.flusher.Record(siteID, day, path, refHost, country)
+		if err := h.flusher.Record(siteID, day, path, refHost, country); err != nil {
+			if errors.Is(err, services.ErrBufferFull) {
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "ingestion buffer full, retry later")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "internal", "could not record view")
+			return
+		}
 	} else {
 		if err := database.RecordView(h.db, siteID, day, path, refHost, country); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal", "could not record view")
