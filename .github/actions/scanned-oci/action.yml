@@ -56,6 +56,8 @@ runs:
         platforms: linux/${{ inputs.arch }}
         outputs: type=oci,dest=${{ runner.temp }}/analyticsdrop.oci,tar=false
         tags: analyticsdrop:release-candidate
+        build-args: |
+          VERSION=${{ steps.version.outputs.version }}
         labels: |
           ${{ inputs.labels }}
           org.opencontainers.image.revision=${{ steps.source.outputs.sha }}

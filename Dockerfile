@@ -17,8 +17,10 @@ COPY . .
 
 ARG TARGETOS
 ARG TARGETARCH
+# The release in VERSION; the image action passes it, a local build says "dev".
+ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
-    -ldflags="-s -w" \
+    -ldflags="-s -w -X github.com/Ulzuhan/analyticsdrop/internal/buildinfo.Version=${VERSION}" \
     -trimpath \
     -o /build/bin/analyticsdrop ./cmd/analyticsdrop
 

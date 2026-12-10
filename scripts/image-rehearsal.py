@@ -245,7 +245,10 @@ def main():
     assert c["Architecture"] == args.arch and c["Os"] == "linux"
     assert c["Config"]["User"] == "analyticsdrop:analyticsdrop"
     assert c["Config"]["Labels"]["io.kaicorp.analyticsdrop.rollback-image"] == args.baseline
-    assert c["Config"]["Labels"]["org.opencontainers.image.version"] == (ROOT / "VERSION").read_text().strip()
+    release = (ROOT / "VERSION").read_text().strip()
+    assert c["Config"]["Labels"]["org.opencontainers.image.version"] == release
+    # The binary reports the same release the label declares.
+    assert command("docker", "run", "--rm", "--network", "none", "--user", "10001:10001", args.candidate, "version") == release
     for name, value in CONTRACTS.items():
         assert c["Config"]["Labels"]["io.kaicorp.analyticsdrop." + name] == value
 
