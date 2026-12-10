@@ -84,12 +84,18 @@ func (h *AuthHandler) BackchannelLogout(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusOK)
 }
 
-// Me reports who the caller is, or 401.
+// Me reports who the caller is, or 401. Only identity and the admin flag:
+// the server-side session ID and the groups stay on the server.
 func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	session, err := h.auth.GetSession(r)
 	if err != nil || session == nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in at /auth/login")
 		return
 	}
-	writeJSON(w, http.StatusOK, session)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":  session.UserID,
+		"username": session.Username,
+		"email":    session.Email,
+		"is_admin": session.IsAdmin,
+	})
 }
