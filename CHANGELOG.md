@@ -34,8 +34,9 @@ rehearse a return against.
   once; the old one stops at once and the counters stay.
 - **Supabase GoTrue as provider:** ID tokens signed `ES256` as well as
   `RS256`, PKCE S256, groups from the access token when UserInfo carries only
-  `sub`, and `ANALYTICSDROP_OIDC_INTERNAL_BASE` to reach the provider by an
-  internal address while browsers use the public issuer.
+  `sub`, the client secret sent in the request body (`client_secret_post`),
+  and `ANALYTICSDROP_OIDC_INTERNAL_BASE` to reach the provider by an internal
+  address while browsers use the public issuer.
 - **`/?sso=1`** sends a browser with a session to the dashboard, and one
   without to sign-in, for links from the other KaiCorp Labs tools.
 - **Same-origin protection** (`http.CrossOriginProtection`) on every dashboard
