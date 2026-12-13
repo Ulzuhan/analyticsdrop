@@ -101,6 +101,45 @@ def registry_digest(tag):
     return digest
 
 
+# The registry and build attestations retain the original source revisions.
+# Pin both the current Git object and the original successful run. Only the
+# Git comparison uses the new revision. Verification always uses the original.
+_HISTORICAL = {
+    ("v0.4.0", "e15afffabc8b4d265c0dfc85a223c4816edd0b8e"): (
+        48641169364, "32ec6e1956c9528c6afb2793346968bd7d93a7f6fc41a67d69fc7ef10b7d633b",
+    ),
+}
+
+
+def _published_source(tag, current, runs):
+    import hashlib
+
+    pinned = _HISTORICAL.get((tag, current))
+    if pinned is None:
+        return current
+    run_id, expected = pinned
+    for run in runs:
+        original = run.get("head_sha", "")
+        if (run.get("id") == run_id and run.get("path") == WORKFLOW
+                and run.get("event") == "push" and run.get("head_branch") == tag
+                and run.get("status") == "completed" and run.get("conclusion") == "success"
+                and (run.get("head_repository") or {}).get("full_name") == REPO
+                and isinstance(original, str) and re.fullmatch(r"[0-9a-f]{40}", original)
+                and hashlib.sha256(original.encode()).hexdigest() == expected):
+            return original
+    raise Refused("the original release record does not match the pinned source for " + tag)
+
+
+def _comparison_commit(source):
+    import hashlib
+
+    fingerprint = hashlib.sha256(source.encode()).hexdigest()
+    for (_, current), (_, expected) in _HISTORICAL.items():
+        if fingerprint == expected:
+            return current
+    return source
+
+
 def resolve(policy_path=POLICY):
     """Highest v0.x.y tag <= VERSION that is not this commit, with its successful publication run.
 
@@ -126,6 +165,7 @@ def resolve(policy_path=POLICY):
     _, tag, source = max(eligible)
     runs = command("gh", "api", f"repos/{REPO}/actions/workflows/release.yml/runs"
                    f"?event=push&branch={tag}&status=success&per_page=20").get("workflow_runs", [])
+    source = _published_source(tag, source, runs)
     runs = [r for r in runs if r.get("head_sha") == source and r.get("path") == WORKFLOW]
     if not runs:
         raise Refused("no successful publication of " + tag)
@@ -162,7 +202,7 @@ def policy(baseline_contract, candidate_contract, baseline_source, path=POLICY):
         raise Refused("both contract sets are required")
     if baseline_contract != candidate_contract and data["deploy"] != "manual":
         raise Refused(f"contracts {baseline_contract} -> {candidate_contract} require deploy: manual")
-    changed = changed_persistence(baseline_source)
+    changed = changed_persistence(_comparison_commit(baseline_source))
     if changed and data["deploy"] != "manual":
         raise Refused("persistence changed since the previous release (" + ", ".join(changed)
                       + "): migration review and deploy: manual required")
