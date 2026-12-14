@@ -93,9 +93,7 @@ runs:
         TRIVY_TIMEOUT: 20m
     - name: Install isolated rehearsal and OCI inspection tools
       shell: bash
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install --no-install-recommends -y skopeo sqlite3 python3-cryptography
+      run: bash .github/scripts/install-oci-tools.sh sqlite3 python3-cryptography
     - id: runtime
       name: Verify every OCI byte and load the exact config ID
       shell: bash
