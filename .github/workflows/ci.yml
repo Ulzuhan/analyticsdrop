@@ -38,12 +38,12 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
 
       - name: Verify Dependencies
         run: |
-          test "$(go env GOVERSION)" = "go1.27.4"
+          test "$(go env GOVERSION)" = "go1.27.5"
           go mod verify
 
       - name: Check Formatting
@@ -173,8 +173,7 @@ jobs:
           test "$AMD64_SOURCE" = "$ARM64_SOURCE"
           # Both architectures must have been tested against the same previous release.
           [[ -n "$ANALYTICSDROP_ROLLBACK_IMAGE" && "$ANALYTICSDROP_ROLLBACK_IMAGE" == "$ARM64_ROLLBACK_IMAGE" ]]
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y skopeo
+          bash .github/scripts/install-oci-tools.sh
           tar -C "$RUNNER_TEMP/amd64" -xf "$RUNNER_TEMP/amd64/analyticsdrop-oci-amd64.tar"
           tar -C "$RUNNER_TEMP/arm64" -xf "$RUNNER_TEMP/arm64/analyticsdrop-oci-arm64.tar"
           merged=$(python3 scripts/oci-release.py merge \
@@ -219,10 +218,7 @@ jobs:
           SOURCE: ${{ needs.oci-merge.outputs.source }}
           ANALYTICSDROP_ROLLBACK_IMAGE: ${{ needs.oci-merge.outputs.rollback }}
         run: |
-          # A slow mirror once hung apt-get past the job limit: bound each call and retry instead.
-          apt=(sudo timeout 300 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30)
-          "${apt[@]}" update -qq
-          "${apt[@]}" install --no-install-recommends -y skopeo
+          bash .github/scripts/install-oci-tools.sh
           test "$(cat "$RUNNER_TEMP/transfer/analyticsdrop-oci-source.txt")" = "$SOURCE"
           test "$(cat "$RUNNER_TEMP/transfer/analyticsdrop-oci-digest.txt")" = "$DIGEST"
           tar -C "$RUNNER_TEMP/transfer" -xf "$RUNNER_TEMP/transfer/analyticsdrop-oci.tar"

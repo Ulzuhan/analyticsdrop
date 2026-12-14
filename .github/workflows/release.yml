@@ -45,8 +45,7 @@ jobs:
       - name: Verify the gated layout after transfer
         run: |
           test "$SOURCE" = "$GITHUB_SHA"
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y skopeo
+          bash .github/scripts/install-oci-tools.sh
           tar -C "$RUNNER_TEMP/transfer" -xf "$RUNNER_TEMP/transfer/analyticsdrop-oci.tar"
           python3 scripts/oci-release.py verify --layout "$RUNNER_TEMP/transfer/analyticsdrop.oci" --digest "$DIGEST" --source "$SOURCE"
       - name: The stable tag is the authorization and must name the reviewed VERSION
